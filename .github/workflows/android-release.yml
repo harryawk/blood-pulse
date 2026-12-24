@@ -21,7 +21,7 @@ jobs:
       BLOOD_VERSION: "0.0.22"
       ANDROID_COMPILE_SDK: "35"
       ANDROID_BUILD_TOOLS: "35.0.0"
-      APK_NAME: "pulse-v1.0.0-arm64.apk"
+      APK_NAME: "pulse-v1.0.1-arm64.apk"
 
     steps:
       - name: Checkout repository
@@ -178,17 +178,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.0.0' }}"
+          TAG="${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.0.1' }}"
           NOTES=$(cat <<'EOF'
-          ## Pulse v1.0.0 — Built with Blood Programming Language
+          ## Pulse v1.0.1 — Touch Interaction Fix
 
-          A native GPU Android app written in **[Blood](https://blood-lang.org) v0.0.22** using `ui.android` (Vulkan 1.1 renderer + `BloodView`).
+          Fixes non-responsive buttons/tabs/chips on Android (`blood_android_event` previously dropped `eph.grip` between stateless `EV_DOWN` and `EV_UP` surfaces, causing `ui.Input.Up` to skip activation).
 
-          ### What's inside
-          - **Breathe**: Guided breathwork visualizer (`Box 4-4`, `4-7-8`, `Flow`, `Deep`) with live GPU-animated concentric rings, orbital halos, and cycle stats.
-          - **Focus**: Precision flow timer (`15m`, `25m`, `45m`, `5m Break`) with GPU radial progress arc, `+5m` extension, and daily completion counters.
-          - **Lab**: Monotonic-ns **Reaction Speed Lab** with sparkline history bars + interactive **Vulkan Constellation** particle canvas with live FPS / frame-time readout.
-          - **Snapshot persistence**: State survives rotation/recreation via `blood_android_snapshot`.
+          ### Changes in v1.0.1
+          - Fixed touch tap activation across `EV_DOWN` → `EV_UP` on all buttons, pattern/preset chips, reaction card, and bottom tabs.
+          - Added `REQ_DRAGGING` on `EV_DOWN` inside the Vulkan Constellation canvas so finger drag tracks smoothly without triggering view scroll.
+          - Forces `REQ_WANTS_FRAME` immediately on any state-dirty input.
+
+          > **Note:** CI generates a fresh signing key per build — uninstall `v1.0.0` before installing `v1.0.1`.
 
           ### Install requirements
           - Android 9.0 (API 28) or newer

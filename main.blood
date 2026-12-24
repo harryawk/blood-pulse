@@ -117,14 +117,29 @@ pub fn android_event(
                 ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
                 surface.frame_with(app, handle, app_draw)
             } else {
-                if kind == ui.engine.EV_UP && app.pressed_id_bits != 0u64 {
-                    let _ = surface.inner.window.eph.press_to(ui.Id { bits: app.pressed_id_bits })
-                    app.pressed_id_bits = 0u64
-                }
+                let px = a.to_f32() / 16.0
+                let py = b.to_f32() / 16.0
                 update_orbit_pointer(mut app, surface, kind, a, b)
-                ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
                 if kind == ui.engine.EV_DOWN {
-                    app.pressed_id_bits = surface.inner.window.eph.press.bits
+                    if surface.inner.window.pick(.Control, px, py) is .Some(p) {
+                        app.pressed_id_bits = p.target.owner.key
+                    } else {
+                        app.pressed_id_bits = 0u64
+                    }
+                    ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
+                } else if kind == ui.engine.EV_UP {
+                    let pressed = app.pressed_id_bits
+                    app.pressed_id_bits = 0u64
+                    if pressed != 0u64 && surface.inner.window.pick(.Control, px, py) is .Some(p) && p.target.owner.key == pressed {
+                        surface.inner.window.input_with(mut app, ui.Input.Activate { id: ui.Id { bits: pressed } }, app_draw, app_on)
+                        surface.inner.window.invalidate()
+                    }
+                } else if kind == ui.engine.EV_BLUR {
+                    app.pressed_id_bits = 0u64
+                    app.orbit_active = false
+                    ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
+                } else {
+                    ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
                 }
                 if kind == ui.engine.EV_KEY && a == ui.engine.HOST_KEY_ESCAPE && app.tab != TAB_BREATHE {
                     app.tab = TAB_BREATHE
@@ -136,15 +151,20 @@ pub fn android_event(
             let dirty = app.dirty
             app.dirty = false
             let flags = surface.requests(0u32, dirty)
-            let flags_anim = if app_wants_anim(app) {
+            let flags_anim = if app_wants_anim(app) || dirty {
                 flags | ui.android.REQ_WANTS_FRAME
             } else {
                 flags
             }
-            let flags_back = if app.tab != TAB_BREATHE {
-                flags_anim | ui.android.REQ_BACK
+            let flags_drag = if kind == ui.engine.EV_DOWN && app.orbit_active {
+                flags_anim | ui.android.REQ_DRAGGING
             } else {
                 flags_anim
+            }
+            let flags_back = if app.tab != TAB_BREATHE {
+                flags_drag | ui.android.REQ_BACK
+            } else {
+                flags_drag
             }
             slot.write(app)
             flags_back
