@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.0.0)"
         required: false
-        default: "v1.0.0"
+        default: "v1.0.2"
 
 permissions:
   contents: write
@@ -21,7 +21,7 @@ jobs:
       BLOOD_VERSION: "0.0.22"
       ANDROID_COMPILE_SDK: "35"
       ANDROID_BUILD_TOOLS: "35.0.0"
-      APK_NAME: "pulse-v1.0.1-arm64.apk"
+      APK_NAME: "pulse-v1.0.2-arm64.apk"
 
     steps:
       - name: Checkout repository
@@ -103,6 +103,10 @@ jobs:
           "${NM}" -D --defined-only build/stage/lib/arm64-v8a/libapp.so | grep -E "JNI_OnLoad|blood_android_"
 
       - name: Compile Java, package, align, and sign APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME}"
@@ -146,20 +150,13 @@ jobs:
           "${BT}/zipalign" -p -f -v 4 build/unsigned.apk build/aligned.apk >/dev/null
 
           # 7. Sign APK
-          keytool -genkeypair -v \
-            -keystore build/pulse-release.keystore \
-            -alias pulse \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass android \
-            -keypass android \
-            -dname "CN=Pulse Blood App, O=harryawk, C=US" >/dev/null 2>&1
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > build/pulse-release.p12
 
           "${BT}/apksigner" sign \
-            --ks build/pulse-release.keystore \
-            --ks-pass pass:android \
-            --key-pass pass:android \
+            --ks build/pulse-release.p12 \
+            --ks-type PKCS12 \
+            --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+            --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
             --ks-key-alias pulse \
             --out "build/${APK_NAME}" \
             build/aligned.apk
@@ -178,9 +175,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.0.1' }}"
+          TAG="${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.0.2' }}"
           NOTES=$(cat <<'EOF'
-          ## Pulse v1.0.1 — Touch Interaction Fix
+          ## Pulse v1.0.2 — Persistent Release Signing
 
           Fixes non-responsive buttons/tabs/chips on Android (`blood_android_event` previously dropped `eph.grip` between stateless `EV_DOWN` and `EV_UP` surfaces, causing `ui.Input.Up` to skip activation).
 
@@ -188,8 +185,9 @@ jobs:
           - Fixed touch tap activation across `EV_DOWN` → `EV_UP` on all buttons, pattern/preset chips, reaction card, and bottom tabs.
           - Added `REQ_DRAGGING` on `EV_DOWN` inside the Vulkan Constellation canvas so finger drag tracks smoothly without triggering view scroll.
           - Forces `REQ_WANTS_FRAME` immediately on any state-dirty input.
+          - Signs releases with a persistent PKCS#12 keystore stored in GitHub Actions secrets.
 
-          > **Note:** CI generates a fresh signing key per build — uninstall `v1.0.0` before installing `v1.0.1`.
+          > Existing v1.0.0 and v1.0.1 installs use earlier temporary signing keys. This release starts a persistent signing identity for subsequent updates.
 
           ### Install requirements
           - Android 9.0 (API 28) or newer
