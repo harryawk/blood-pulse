@@ -27,11 +27,25 @@ jobs:
           gradle-version: "8.9"
       - name: Build Kotlin APK
         run: gradle --no-daemon assembleRelease
+      - name: Sign Kotlin release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/pulse-release.p12
+          BT="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          "$BT/apksigner" sign --ks /tmp/pulse-release.p12 --ks-type PKCS12 \
+            --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+            --ks-key-alias pulse --out app/build/outputs/apk/release/app-release.apk \
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          "$BT/apksigner" verify --verbose app/build/outputs/apk/release/app-release.apk
       - name: Record package size
         run: |
-          stat -c 'kotlin_release_apk_bytes=%s' app/build/outputs/apk/release/app-release-unsigned.apk
-          sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
+          stat -c 'kotlin_signed_release_apk_bytes=%s' app/build/outputs/apk/release/app-release.apk
+          sha256sum app/build/outputs/apk/release/app-release.apk
       - uses: actions/upload-artifact@v4
         with:
           name: pulse-kotlin-release
-          path: pulse-kotlin/app/build/outputs/apk/release/app-release-unsigned.apk
+          path: pulse-kotlin/app/build/outputs/apk/release/app-release.apk
