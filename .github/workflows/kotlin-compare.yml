@@ -26,12 +26,12 @@ jobs:
         with:
           gradle-version: "8.9"
       - name: Build Kotlin APK
-        run: gradle --no-daemon assembleDebug
+        run: gradle --no-daemon assembleRelease
       - name: Record package size
         run: |
-          stat -c 'kotlin_debug_apk_bytes=%s' app/build/outputs/apk/debug/app-debug.apk
-          sha256sum app/build/outputs/apk/debug/app-debug.apk
+          stat -c 'kotlin_release_apk_bytes=%s' app/build/outputs/apk/release/app-release-unsigned.apk
+          sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: pulse-kotlin-debug
-          path: pulse-kotlin/app/build/outputs/apk/debug/app-debug.apk
+          name: pulse-kotlin-release
+          path: pulse-kotlin/app/build/outputs/apk/release/app-release-unsigned.apk
