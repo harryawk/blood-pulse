@@ -1,0 +1,530 @@
+/// Pure-Blood state, breathwork engine, focus timer, reaction speed lab,
+/// orbital particle simulation, and compact binary snapshot codec for Pulse.
+namespace pulse
+
+pub const SNAPSHOT_MAGIC: u32 = 0x504C5331u32 // "PLS1"
+pub const SNAPSHOT_BYTES: u64 = 128u64
+
+pub const TAB_BREATHE: u8 = 0u8
+pub const TAB_FOCUS: u8 = 1u8
+pub const TAB_LAB: u8 = 2u8
+
+pub const REACT_IDLE: u8 = 0u8
+pub const REACT_WAITING: u8 = 1u8
+pub const REACT_GO: u8 = 2u8
+pub const REACT_TOO_SOON: u8 = 3u8
+pub const REACT_RESULT: u8 = 4u8
+
+pub const NS_PER_MS: u64 = 1_000_000u64
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SelectTab(u8)
+    SelectBreathPattern(u8)
+    ToggleBreath
+    ResetBreath
+    SelectFocusPreset(u8)
+    ToggleFocus
+    AddFiveMin
+    ResetFocus
+    TapReaction
+    ResetOrbit
+}
+
+@derive(Eq)
+pub struct BreathPattern {
+    pub name: str
+    pub inhale_ms: u64
+    pub hold1_ms: u64
+    pub exhale_ms: u64
+    pub hold2_ms: u64
+    pub caption: str
+}
+
+pub fn breath_pattern(idx: u8) -> BreathPattern {
+    if idx == 0u8 {
+        BreathPattern {
+            name: "Box 4-4"
+            inhale_ms: 4000u64
+            hold1_ms: 4000u64
+            exhale_ms: 4000u64
+            hold2_ms: 4000u64
+            caption: "4s Inhale · 4s Hold · 4s Exhale · 4s Hold"
+        }
+    } else if idx == 1u8 {
+        BreathPattern {
+            name: "4-7-8"
+            inhale_ms: 4000u64
+            hold1_ms: 7000u64
+            exhale_ms: 8000u64
+            hold2_ms: 0u64
+            caption: "4s Inhale · 7s Hold · 8s Exhale"
+        }
+    } else if idx == 2u8 {
+        BreathPattern {
+            name: "Flow"
+            inhale_ms: 4000u64
+            hold1_ms: 2000u64
+            exhale_ms: 4000u64
+            hold2_ms: 0u64
+            caption: "4s Inhale · 2s Hold · 4s Exhale"
+        }
+    } else {
+        BreathPattern {
+            name: "Deep"
+            inhale_ms: 5000u64
+            hold1_ms: 0u64
+            exhale_ms: 5000u64
+            hold2_ms: 0u64
+            caption: "5s Inhale · 5s Exhale · Coherent rhythm"
+        }
+    }
+}
+
+pub fn breath_cycle_ms(p: BreathPattern) -> u64 {
+    p.inhale_ms + p.hold1_ms + p.exhale_ms + p.hold2_ms
+}
+
+pub fn breath_bpm_tenths(p: BreathPattern) -> u64 {
+    let total = breath_cycle_ms(p)
+    if total == 0u64 { return 0u64 }
+    (600_000u64 + total / 2u64) / total
+}
+
+@derive(Eq)
+pub struct BreathReadout {
+    pub phase_label: str
+    pub remaining_tenths: u64
+    /// Normalized visual orb size factor in `[0.0, 1.0]`.
+    pub expansion: u32
+    /// Normalized progress within the entire cycle in `[0.0, 1000.0]`.
+    pub cycle_permille: u32
+    pub is_accent_cyan: bool
+}
+
+pub fn breath_readout(p: BreathPattern, phase_elapsed_ms: u64, running: bool) -> BreathReadout {
+    let total = breath_cycle_ms(p)
+    if !running && phase_elapsed_ms == 0u64 {
+        return BreathReadout {
+            phase_label: "READY"
+            remaining_tenths: p.inhale_ms / 100u64
+            expansion: 350u32
+            cycle_permille: 0u32
+            is_accent_cyan: false
+        }
+    }
+    let pos = if total > 0u64 { phase_elapsed_ms % total } else { 0u64 }
+    let cycle_pm = if total > 0u64 { ((pos * 1000u64) / total).to_u32() } else { 0u32 }
+    if pos < p.inhale_ms {
+        let rem = p.inhale_ms - pos
+        let exp = if p.inhale_ms > 0u64 { ((pos * 1000u64) / p.inhale_ms).to_u32() } else { 1000u32 }
+        return BreathReadout {
+            phase_label: "INHALE"
+            remaining_tenths: (rem + 50u64) / 100u64
+            expansion: exp
+            cycle_permille: cycle_pm
+            is_accent_cyan: false
+        }
+    }
+    let after_in = pos - p.inhale_ms
+    if after_in < p.hold1_ms {
+        let rem = p.hold1_ms - after_in
+        return BreathReadout {
+            phase_label: "HOLD"
+            remaining_tenths: (rem + 50u64) / 100u64
+            expansion: 1000u32
+            cycle_permille: cycle_pm
+            is_accent_cyan: true
+        }
+    }
+    let after_h1 = after_in - p.hold1_ms
+    if after_h1 < p.exhale_ms {
+        let rem = p.exhale_ms - after_h1
+        let exp = if p.exhale_ms > 0u64 { 1000u32 - ((after_h1 * 1000u64) / p.exhale_ms).to_u32() } else { 0u32 }
+        return BreathReadout {
+            phase_label: "EXHALE"
+            remaining_tenths: (rem + 50u64) / 100u64
+            expansion: exp
+            cycle_permille: cycle_pm
+            is_accent_cyan: true
+        }
+    }
+    let after_ex = after_h1 - p.exhale_ms
+    let rem = if after_ex < p.hold2_ms { p.hold2_ms - after_ex } else { 0u64 }
+    BreathReadout {
+        phase_label: "REST"
+        remaining_tenths: (rem + 50u64) / 100u64
+        expansion: 0u32
+        cycle_permille: cycle_pm
+        is_accent_cyan: false
+    }
+}
+
+pub fn focus_preset_label(idx: u8) -> str {
+    if idx == 0u8 { "15m" }
+    else if idx == 1u8 { "25m Flow" }
+    else if idx == 2u8 { "45m" }
+    else { "5m Break" }
+}
+
+pub fn focus_preset_name(idx: u8) -> str {
+    if idx == 0u8 { "SPRINT SESSION" }
+    else if idx == 1u8 { "FLOW SESSION" }
+    else if idx == 2u8 { "DEEP WORK" }
+    else { "SHORT BREAK" }
+}
+
+pub fn focus_preset_secs(idx: u8) -> u64 {
+    if idx == 0u8 { 15u64 * 60u64 }
+    else if idx == 1u8 { 25u64 * 60u64 }
+    else if idx == 2u8 { 45u64 * 60u64 }
+    else { 5u64 * 60u64 }
+}
+
+@derive(Copy)
+pub struct App {
+    pub tab: u8 = TAB_BREATHE
+    pub dirty: bool = false
+    pub now_ns: u64 = 0u64
+    pub last_tick_ns: u64 = 0u64
+    pub dt_ms_ema: f32 = 8.3
+    pub fps_ema: f32 = 60.0
+    pub vp_w: f32 = 412.0
+    pub vp_h: f32 = 915.0
+    pub inset_top: f32 = 28.0
+    pub inset_bottom: f32 = 16.0
+
+    // Breathwork
+    pub breath_pattern: u8 = 0u8
+    pub breath_running: bool = true
+    pub breath_elapsed_ms: u64 = 0u64
+    pub breath_cycles: u64 = 0u64
+    pub breath_total_ms: u64 = 0u64
+
+    // Focus timer
+    pub focus_preset: u8 = 1u8
+    pub focus_running: bool = false
+    pub focus_total_ms: u64 = 1_500_000u64
+    pub focus_remaining_ms: u64 = 1_500_000u64
+    pub focus_sessions_today: u64 = 0u64
+    pub focus_minutes_today: u64 = 0u64
+
+    // Reaction Speed Lab
+    pub react_phase: u8 = REACT_IDLE
+    pub react_wait_ns: u64 = 0u64
+    pub react_go_ns: u64 = 0u64
+    pub react_last_ms: u64 = 0u64
+    pub react_best_ms: u64 = 0u64
+    pub react_count: u8 = 0u8
+    pub react_history: [u16; 8] = [0u16; 8]
+    pub prng_state: u64 = 0x9E3779B97F4A7C15u64
+
+    // Interactive Vulkan Constellation
+    pub orbit_x: f32 = 0.0
+    pub orbit_y: f32 = 0.0
+    pub orbit_active: bool = false
+    pub orbit_time_s: f32 = 0.0
+
+    // Preserved across stateless Android surface events
+    pub pressed_id_bits: u64 = 0u64
+}
+
+pub fn App.default() -> App {
+    App {}
+}
+
+pub fn next_rand(mut s: App) -> u64 {
+    let x = s.prng_state ^ (s.now_ns | 1u64)
+    let x1 = x ^ (x << 13u64)
+    let x2 = x1 ^ (x1 >> 7u64)
+    let x3 = x2 ^ (x2 << 17u64)
+    s.prng_state = if x3 == 0u64 { 0xA5A5A5A55A5A5A5Au64 } else { x3 }
+    s.prng_state
+}
+
+pub fn record_reaction(mut s: App, ms: u64) {
+    let clamped = if ms < 1u64 { 1u64 } else if ms > 9999u64 { 9999u64 } else { ms }
+    s.react_last_ms = clamped
+    if s.react_best_ms == 0u64 || clamped < s.react_best_ms {
+        s.react_best_ms = clamped
+    }
+    if s.react_count < 8u8 {
+        s.react_history[s.react_count.to_u64()] = clamped.to_u16()
+        s.react_count = s.react_count + 1u8
+    } else {
+        for i in 0..7u64 {
+            s.react_history[i] = s.react_history[i + 1u64]
+        }
+        s.react_history[7u64] = clamped.to_u16()
+    }
+    s.dirty = true
+}
+
+pub fn reaction_avg_ms(s: App) -> u64 {
+    if s.react_count == 0u8 { return 0u64 }
+    let sum: u64 = 0u64
+    let n = s.react_count.to_u64()
+    for i in 0..n {
+        sum += s.react_history[i].to_u64()
+    }
+    sum / n
+}
+
+pub fn reaction_verdict(ms: u64) -> str {
+    if ms < 180u64 { "Lightning fast! Tap to try again." }
+    else if ms < 240u64 { "Sharp reflexes! Tap to run again." }
+    else if ms < 320u64 { "Solid reaction. Tap to beat your best." }
+    else { "Warming up — tap to run again." }
+}
+
+pub fn app_advance(mut s: App, now_ns: u64) -> bool {
+    let prev = s.last_tick_ns
+    if now_ns > 0u64 && now_ns < prev { return false }
+    s.now_ns = now_ns
+    if prev == 0u64 {
+        s.last_tick_ns = now_ns
+        if s.react_phase == REACT_WAITING && now_ns >= s.react_wait_ns {
+            s.react_phase = REACT_GO
+            s.react_go_ns = now_ns
+        }
+        return true
+    }
+    let dt_ns = now_ns - prev
+    s.last_tick_ns = now_ns
+    let dt_ms = (dt_ns.to_f64() / 1_000_000.0).to_f32()
+    if dt_ms >= 1.0 && dt_ms <= 250.0 {
+        s.dt_ms_ema = s.dt_ms_ema * 0.88 + dt_ms * 0.12
+        let inst_fps = 1000.0 / s.dt_ms_ema
+        s.fps_ema = if inst_fps > 240.0 { 240.0 } else { inst_fps }
+    }
+    let step_ms = if dt_ns / NS_PER_MS > 250u64 { 250u64 } else { dt_ns / NS_PER_MS }
+    s.orbit_time_s = s.orbit_time_s + (step_ms.to_f32() * 0.001)
+
+    let changed = false
+    if s.breath_running && step_ms > 0u64 {
+        let p = breath_pattern(s.breath_pattern)
+        let cycle = breath_cycle_ms(p)
+        let before_cycles = if cycle > 0u64 { s.breath_elapsed_ms / cycle } else { 0u64 }
+        s.breath_elapsed_ms = s.breath_elapsed_ms + step_ms
+        s.breath_total_ms = s.breath_total_ms + step_ms
+        let after_cycles = if cycle > 0u64 { s.breath_elapsed_ms / cycle } else { 0u64 }
+        if after_cycles > before_cycles {
+            s.breath_cycles = s.breath_cycles + (after_cycles - before_cycles)
+            s.dirty = true
+        }
+        changed = true
+    }
+    if s.focus_running && step_ms > 0u64 {
+        if step_ms >= s.focus_remaining_ms {
+            let mins = s.focus_total_ms / 60_000u64
+            s.focus_remaining_ms = 0u64
+            s.focus_running = false
+            s.focus_sessions_today = s.focus_sessions_today + 1u64
+            s.focus_minutes_today = s.focus_minutes_today + mins
+            s.dirty = true
+        } else {
+            s.focus_remaining_ms = s.focus_remaining_ms - step_ms
+        }
+        changed = true
+    }
+    if s.react_phase == REACT_WAITING && now_ns >= s.react_wait_ns {
+        s.react_phase = REACT_GO
+        s.react_go_ns = now_ns
+        changed = true
+    }
+    if s.tab == TAB_LAB {
+        changed = true
+    }
+    changed
+}
+
+pub fn app_wants_anim(s: App) -> bool {
+    (s.tab == TAB_BREATHE && s.breath_running)
+        || (s.tab == TAB_FOCUS && s.focus_running)
+        || (s.tab == TAB_LAB)
+        || (s.react_phase == REACT_WAITING)
+}
+
+pub fn app_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .SelectTab(t) => {
+            if t <= TAB_LAB {
+                s.tab = t
+                s.dirty = true
+            }
+        }
+        .SelectBreathPattern(i) => {
+            if i <= 3u8 {
+                s.breath_pattern = i
+                s.breath_elapsed_ms = 0u64
+                s.dirty = true
+            }
+        }
+        .ToggleBreath => {
+            s.breath_running = !s.breath_running
+            s.dirty = true
+        }
+        .ResetBreath => {
+            s.breath_running = false
+            s.breath_elapsed_ms = 0u64
+            s.breath_cycles = 0u64
+            s.breath_total_ms = 0u64
+            s.dirty = true
+        }
+        .SelectFocusPreset(i) => {
+            if i <= 3u8 {
+                s.focus_preset = i
+                let total_ms = focus_preset_secs(i) * 1000u64
+                s.focus_total_ms = total_ms
+                s.focus_remaining_ms = total_ms
+                s.focus_running = false
+                s.dirty = true
+            }
+        }
+        .ToggleFocus => {
+            if s.focus_remaining_ms == 0u64 {
+                s.focus_remaining_ms = s.focus_total_ms
+            }
+            s.focus_running = !s.focus_running
+            s.dirty = true
+        }
+        .AddFiveMin => {
+            s.focus_total_ms = s.focus_total_ms + 300_000u64
+            s.focus_remaining_ms = s.focus_remaining_ms + 300_000u64
+            s.dirty = true
+        }
+        .ResetFocus => {
+            let total_ms = focus_preset_secs(s.focus_preset) * 1000u64
+            s.focus_total_ms = total_ms
+            s.focus_remaining_ms = total_ms
+            s.focus_running = false
+            s.dirty = true
+        }
+        .TapReaction => {
+            if s.react_phase == REACT_IDLE || s.react_phase == REACT_RESULT || s.react_phase == REACT_TOO_SOON {
+                let r = next_rand(mut s)
+                let delay_ms = 1400u64 + (r % 2400u64)
+                s.react_phase = REACT_WAITING
+                s.react_wait_ns = s.now_ns + delay_ms * NS_PER_MS
+                s.react_go_ns = 0u64
+            } else if s.react_phase == REACT_WAITING {
+                s.react_phase = REACT_TOO_SOON
+            } else if s.react_phase == REACT_GO {
+                let diff_ns = s.now_ns.saturating_sub(s.react_go_ns)
+                let ms = diff_ns / NS_PER_MS
+                record_reaction(mut s, ms)
+                s.react_phase = REACT_RESULT
+            }
+        }
+        .ResetOrbit => {
+            s.orbit_x = 0.0
+            s.orbit_y = 0.0
+            s.orbit_active = false
+        }
+    }
+    move cmds
+}
+
+priv fn push_u32_le(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 0xFFu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn push_u64_le(mut out: [u8], at: u64, v: u64) {
+    push_u32_le(mut out, at, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut out, at + 4u64, (v >> 32u64).to_u32())
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(data: [u8], at: u64) -> u64 {
+    read_u32_le(data, at).to_u64() | (read_u32_le(data, at + 4u64).to_u64() << 32u64)
+}
+
+pub fn encode_snapshot(s: App, mut out: [u8]) -> u64 {
+    if out.len() < SNAPSHOT_BYTES { return SNAPSHOT_BYTES }
+    for i in 0..SNAPSHOT_BYTES { out[i] = 0u8 }
+    push_u32_le(mut out, 0u64, SNAPSHOT_MAGIC)
+    out[4u64] = 1u8 // version
+    out[5u64] = s.tab
+    out[6u64] = s.breath_pattern
+    out[7u64] = if s.breath_running { 1u8 } else { 0u8 }
+    out[8u64] = s.focus_preset
+    out[9u64] = if s.focus_running { 1u8 } else { 0u8 }
+    out[10u64] = s.react_count
+    push_u64_le(mut out, 16u64, s.breath_cycles)
+    push_u64_le(mut out, 24u64, s.breath_total_ms)
+    push_u64_le(mut out, 32u64, s.focus_total_ms)
+    push_u64_le(mut out, 40u64, s.focus_remaining_ms)
+    push_u64_le(mut out, 48u64, s.focus_sessions_today)
+    push_u64_le(mut out, 56u64, s.focus_minutes_today)
+    push_u64_le(mut out, 64u64, s.react_last_ms)
+    push_u64_le(mut out, 72u64, s.react_best_ms)
+    for i in 0..8u64 {
+        let v = s.react_history[i]
+        out[80u64 + i * 2u64] = (v & 0xFFu16).to_u8()
+        out[81u64 + i * 2u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+    }
+    SNAPSHOT_BYTES
+}
+
+pub fn decode_snapshot(data: [u8]) -> App {
+    let s = App.default()
+    if data.len() < SNAPSHOT_BYTES { return s }
+    if read_u32_le(data, 0u64) != SNAPSHOT_MAGIC { return s }
+    if data[4u64] != 1u8 { return s }
+    if data[5u64] <= TAB_LAB { s.tab = data[5u64] }
+    if data[6u64] <= 3u8 { s.breath_pattern = data[6u64] }
+    s.breath_running = data[7u64] != 0u8
+    if data[8u64] <= 3u8 { s.focus_preset = data[8u64] }
+    s.focus_running = data[9u64] != 0u8
+    let rc = data[10u64]
+    s.react_count = if rc <= 8u8 { rc } else { 8u8 }
+    s.breath_cycles = read_u64_le(data, 16u64)
+    s.breath_total_ms = read_u64_le(data, 24u64)
+    let ft = read_u64_le(data, 32u64)
+    if ft >= 60_000u64 && ft <= 7_200_000u64 {
+        s.focus_total_ms = ft
+    }
+    let fr = read_u64_le(data, 40u64)
+    if fr <= s.focus_total_ms {
+        s.focus_remaining_ms = fr
+    }
+    s.focus_sessions_today = read_u64_le(data, 48u64)
+    s.focus_minutes_today = read_u64_le(data, 56u64)
+    s.react_last_ms = read_u64_le(data, 64u64)
+    s.react_best_ms = read_u64_le(data, 72u64)
+    for i in 0..8u64 {
+        let lo = data[80u64 + i * 2u64].to_u16()
+        let hi = data[81u64 + i * 2u64].to_u16() << 8u16
+        s.react_history[i] = lo | hi
+    }
+    s
+}
+
+pub fn format_mmss(ms: u64) -> str {
+    let total_sec = (ms + 999u64) / 1000u64
+    let mm = total_sec / 60u64
+    let ss = total_sec % 60u64
+    let m_str = if mm < 10u64 { "0${mm}" } else { "${mm}" }
+    let s_str = if ss < 10u64 { "0${ss}" } else { "${ss}" }
+    "${m_str}:${s_str}"
+}
+
+pub fn format_two(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+pub fn format_tenths(v: u64) -> str {
+    let whole = v / 10u64
+    let frac = v % 10u64
+    "${whole}.${frac}"
+}

@@ -1,0 +1,113 @@
+/// Pure-Blood unit tests for Pulse state, timers, reaction lab, snapshots, and headless UI.
+namespace pulse_tests
+
+test "breath patterns cycle cleanly through inhale, hold, exhale, rest" {
+    let box_p = pulse.breath_pattern(0u8)
+    assert pulse.breath_cycle_ms(box_p) == 16_000u64
+    assert pulse.breath_bpm_tenths(box_p) == 38u64
+
+    let r0 = pulse.breath_readout(box_p, 2000u64, true)
+    assert r0.phase_label == "INHALE"
+    assert r0.expansion == 500u32
+
+    let r1 = pulse.breath_readout(box_p, 5000u64, true)
+    assert r1.phase_label == "HOLD"
+    assert r1.is_accent_cyan
+
+    let r2 = pulse.breath_readout(box_p, 10000u64, true)
+    assert r2.phase_label == "EXHALE"
+
+    let r3 = pulse.breath_readout(box_p, 14000u64, true)
+    assert r3.phase_label == "REST"
+}
+
+test "focus timer counts down and logs completed session" {
+    let app = pulse.App.default()
+    let cmds = ui.Cmds.new<pulse.Msg>()
+    cmds = pulse.app_on(mut app, .SelectFocusPreset(3u8), move cmds) // 5m break
+    assert app.focus_total_ms == 300_000u64
+    cmds = pulse.app_on(mut app, .ToggleFocus, move cmds)
+    assert app.focus_running
+
+    let t: u64 = 1_000_000_000u64
+    let _ = pulse.app_advance(mut app, t)
+    for _ in 0..1500u64 {
+        t += 200_000_000u64
+        let _ = pulse.app_advance(mut app, t)
+    }
+    assert !app.focus_running
+    assert app.focus_remaining_ms == 0u64
+    assert app.focus_sessions_today == 1u64
+    assert app.focus_minutes_today == 5u64
+}
+
+test "reaction speed lab records scores, best, and average" {
+    let app = pulse.App.default()
+    let cmds = ui.Cmds.new<pulse.Msg>()
+    cmds = pulse.app_on(mut app, .SelectTab(pulse.TAB_LAB), move cmds)
+    cmds = pulse.app_on(mut app, .TapReaction, move cmds)
+    assert app.react_phase == pulse.REACT_WAITING
+
+    // Early tap triggers too soon
+    cmds = pulse.app_on(mut app, .TapReaction, move cmds)
+    assert app.react_phase == pulse.REACT_TOO_SOON
+
+    // Retry and wait until GO
+    cmds = pulse.app_on(mut app, .TapReaction, move cmds)
+    let _ = pulse.app_advance(mut app, app.react_wait_ns)
+    assert app.react_phase == pulse.REACT_GO
+    let _ = pulse.app_advance(mut app, app.react_go_ns + 195u64 * pulse.NS_PER_MS)
+    cmds = pulse.app_on(mut app, .TapReaction, move cmds)
+    assert app.react_phase == pulse.REACT_RESULT
+    assert app.react_last_ms == 195u64
+    assert app.react_best_ms == 195u64
+    assert pulse.reaction_avg_ms(app) == 195u64
+}
+
+test "snapshot codec round-trips all persistent fields" {
+    let app = pulse.App.default()
+    app.tab = pulse.TAB_LAB
+    app.breath_pattern = 2u8
+    app.breath_cycles = 7u64
+    app.breath_total_ms = 120_000u64
+    app.focus_preset = 2u8
+    app.focus_total_ms = 2_700_000u64
+    app.focus_remaining_ms = 1_500_000u64
+    app.focus_sessions_today = 4u64
+    app.focus_minutes_today = 100u64
+    pulse.record_reaction(mut app, 210u64)
+    pulse.record_reaction(mut app, 185u64)
+
+    let buf = std.Vec.filled<u8>(pulse.SNAPSHOT_BYTES, 0u8)
+    let wrote = pulse.encode_snapshot(app, mut buf.view_of_mut())
+    assert wrote == pulse.SNAPSHOT_BYTES
+
+    let restored = pulse.decode_snapshot(buf.view_of())
+    assert restored.tab == pulse.TAB_LAB
+    assert restored.breath_pattern == 2u8
+    assert restored.breath_cycles == 7u64
+    assert restored.focus_sessions_today == 4u64
+    assert restored.focus_minutes_today == 100u64
+    assert restored.react_best_ms == 185u64
+    assert restored.react_last_ms == 185u64
+    assert restored.react_count == 2u8
+    assert pulse.reaction_avg_ms(restored) == 197u64
+}
+
+test "all three tabs render cleanly in headless ui.Scene" {
+    let app = pulse.App.default()
+    let scene = ui.Scene.open<pulse.Msg>(256u64, 412.0, 915.0)
+    let sh = ui.FakeShell {}
+
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, pulse.app_draw)
+    let focus_tab = ui.key("root").child("tabbar").child("tab_focus")
+    scene.input_with(mut app, .Activate { id: focus_tab }, pulse.app_draw, pulse.app_on)
+    assert app.tab == pulse.TAB_FOCUS
+
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, pulse.app_draw)
+    let lab_tab = ui.key("root").child("tabbar").child("tab_lab")
+    scene.input_with(mut app, .Activate { id: lab_tab }, pulse.app_draw, pulse.app_on)
+    assert app.tab == pulse.TAB_LAB
+
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, pulse.app_draw)
+}

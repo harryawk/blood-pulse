@@ -1,0 +1,608 @@
+/// Obsidian dark-mode UI and live Vulkan GPU canvas renderers for Pulse.
+/// Color tokens, spacing, and hierarchy match the FigCraft design at
+/// `C:/Users/sonof/figcraft-designs/blood-pulse/pulse.figcraft`.
+namespace pulse
+
+priv fn c_bg() -> ui.Color { ui.Color.srgb(10u8, 11u8, 15u8, 1.0) }
+priv fn c_surface() -> ui.Color { ui.Color.srgb(19u8, 22u8, 31u8, 1.0) }
+priv fn c_surface2() -> ui.Color { ui.Color.srgb(27u8, 32u8, 45u8, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.srgb(37u8, 43u8, 59u8, 1.0) }
+priv fn c_crimson() -> ui.Color { ui.Color.srgb(244u8, 63u8, 94u8, 1.0) }
+priv fn c_crimson_soft() -> ui.Color { ui.Color.srgb(53u8, 18u8, 29u8, 1.0) }
+priv fn c_crimson_glow() -> ui.Color { ui.Color.srgb(251u8, 113u8, 133u8, 1.0) }
+priv fn c_cyan() -> ui.Color { ui.Color.srgb(56u8, 189u8, 248u8, 1.0) }
+priv fn c_cyan_soft() -> ui.Color { ui.Color.srgb(14u8, 41u8, 56u8, 1.0) }
+priv fn c_emerald() -> ui.Color { ui.Color.srgb(16u8, 185u8, 129u8, 1.0) }
+priv fn c_emerald_soft() -> ui.Color { ui.Color.srgb(11u8, 44u8, 34u8, 1.0) }
+priv fn c_emerald_text() -> ui.Color { ui.Color.srgb(167u8, 243u8, 208u8, 1.0) }
+priv fn c_amber() -> ui.Color { ui.Color.srgb(245u8, 158u8, 11u8, 1.0) }
+priv fn c_amber_soft() -> ui.Color { ui.Color.srgb(52u8, 34u8, 10u8, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.srgb(248u8, 250u8, 252u8, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.srgb(141u8, 151u8, 171u8, 1.0) }
+priv fn c_subtle() -> ui.Color { ui.Color.srgb(88u8, 98u8, 118u8, 1.0) }
+priv fn c_ink_dark() -> ui.Color { ui.Color.srgb(6u8, 19u8, 28u8, 1.0) }
+priv fn c_white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+
+priv fn draw_header(s: App, mut v: ui.View<Msg>) {
+    let badge_text = if s.tab == TAB_BREATHE {
+        "BLOOD GPU"
+    } else if s.tab == TAB_FOCUS {
+        "STREAK ×${s.focus_sessions_today}"
+    } else {
+        "GPU LIVE"
+    }
+    let badge_bg = if s.tab == TAB_BREATHE {
+        c_crimson_soft()
+    } else if s.tab == TAB_FOCUS {
+        c_cyan_soft()
+    } else {
+        c_emerald_soft()
+    }
+    let badge_fg = if s.tab == TAB_BREATHE {
+        c_crimson_glow()
+    } else if s.tab == TAB_FOCUS {
+        c_cyan()
+    } else {
+        c_emerald()
+    }
+    let dot_st = v.style(ui.Style { bg: .Some(c_crimson()), corners: .Capsule })
+    let brand_st = v.style(ui.Style {
+        color: .Some(c_text())
+        font: ui.Font { scale: 1.4, face: ui.FACE_BOLD }
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(badge_bg)
+        border: .Some(badge_fg)
+        border_w: 1.0
+        corners: .Capsule
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let badge_txt_st = v.style(ui.Style {
+        color: .Some(badge_fg)
+        font: ui.Font { scale: 0.78, face: ui.FACE_SEMIBOLD }
+    })
+    v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.rect("brand_dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot_st })
+        v.text("brand", "PULSE", brand_st)
+        v.space()
+        v.row("badge", ui.Box { h: .Hug, align: .Center, style: badge_st }) { mut v =>
+            v.text("badge_txt", badge_text, badge_txt_st)
+        }
+    }
+}
+
+priv fn draw_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    active_bg: ui.Color,
+    active_fg: ui.Color,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { active_bg } else { c_surface() })
+        border: .Some(if active { active_fg } else { c_border() })
+        border_w: 1.0
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 8.0)
+        animate: true
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { active_fg } else { c_muted() })
+        font: ui.Font { scale: 0.86, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM } }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn draw_stat_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    val_color: ui.Color,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 20.0
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 14.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(c_muted())
+        font: ui.Font { scale: 0.72, face: ui.FACE_SEMIBOLD }
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(val_color)
+        font: ui.Font { scale: 1.45, face: ui.FACE_BOLD }
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.text("val", value, val_st)
+    }
+}
+
+priv fn draw_action_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg: ui.Color,
+    fg: ui.Color,
+    border: ui.Color,
+    grow: bool,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 18.0
+        corners: .Squircle
+        pad: ui.Insets.xy(18.0, 0.0)
+        animate: true
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(fg)
+        font: ui.Font { scale: 1.02, face: ui.FACE_SEMIBOLD }
+    })
+    v.row(key, ui.Box { w: if grow { .Fill } else { .Fixed(96.0) }, h: .Fixed(56.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn paint_breath_orb(mut c: ui.canvas.Ctx, ro: BreathReadout, running: bool, w: f32, h: f32) {
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+    let exp = ro.expansion.to_f32() * 0.001
+    let max_r = (if w < h { w } else { h }) * 0.44
+    let outer_r = max_r
+    let prog_r = max_r * 0.84
+    let mid_r = max_r * (0.48 + 0.24 * exp)
+    let inner_r = max_r * (0.34 + 0.16 * exp)
+    let accent = if ro.is_accent_cyan { c_cyan() } else { c_crimson() }
+    let glow = if ro.is_accent_cyan { ui.Color.srgb(125u8, 211u8, 252u8, 0.85) } else { c_crimson_glow() }
+    let track = ui.Color.srgb(31u8, 38u8, 56u8, 1.0)
+    let pi: f32 = 3.14159265
+    let tau: f32 = 6.28318530
+    let start = -pi * 0.5
+
+    // Outer ambient ring
+    c.arc(center, outer_r, 0.0, tau, ui.canvas.StrokeStyle { width: 1.5, ink: track })
+    // Progress track
+    c.arc(center, prog_r, 0.0, tau, ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(24u8, 30u8, 46u8, 1.0) })
+    // Active progress arc
+    let sweep = tau * (ro.cycle_permille.to_f32() * 0.001)
+    if sweep > 0.05 {
+        c.arc(center, prog_r, start, start + sweep, ui.canvas.StrokeStyle { width: 4.5, ink: accent, caps: ui.CAP_ROUND })
+    }
+    // Spinning orbital halo accent when running
+    if running {
+        c.arc(center, outer_r, 0.0, 1.15, ui.canvas.StrokeStyle {
+            width: 2.5
+            ink: glow
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Spin { rad_per_s: 0.9 }
+        })
+        c.arc(center, outer_r, pi, pi + 0.85, ui.canvas.StrokeStyle {
+            width: 2.0
+            ink: c_cyan()
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Spin { rad_per_s: -0.55 }
+        })
+    }
+    // Expanding harmonic inner rings
+    c.arc(center, mid_r, 0.0, tau, ui.canvas.StrokeStyle { width: 1.8, ink: glow })
+    c.arc(center, inner_r, 0.0, tau, ui.canvas.StrokeStyle { width: 2.5, ink: accent })
+
+    // Orbiting spark dot at progress tip
+    let tip_a = start + sweep
+    let tx = cx + std.f32.cos(tip_a) * prog_r
+    let ty = cy + std.f32.sin(tip_a) * prog_r
+    let dot_r = 5.0
+    c.arc(ui.canvas.Pt.new(tx, ty), dot_r, 0.0, tau, ui.canvas.StrokeStyle { width: 5.0, ink: c_white() })
+}
+
+priv fn draw_breathe_tab(s: App, mut v: ui.View<Msg>) {
+    let p = breath_pattern(s.breath_pattern)
+    let ro = breath_readout(p, s.breath_elapsed_ms, s.breath_running)
+
+    // Pattern selector pills
+    v.row("patterns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        for i in 0..4u8 {
+            let bp = breath_pattern(i)
+            draw_chip(mut v, "bp_${i}", bp.name, s.breath_pattern == i, c_crimson_soft(), c_crimson_glow(), .SelectBreathPattern(i))
+        }
+    }
+
+    // Hero breathing visualizer card
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 28.0
+        corners: .Squircle
+        pad: ui.Insets.all(18.0)
+    })
+    let phase_st = v.style(ui.Style {
+        color: .Some(if ro.is_accent_cyan { c_cyan() } else { c_crimson_glow() })
+        font: ui.Font { scale: 0.92, face: ui.FACE_BOLD }
+    })
+    let secs_st = v.style(ui.Style {
+        color: .Some(c_text())
+        font: ui.Font { scale: 2.2, face: ui.FACE_BOLD }
+    })
+    let cap_st = v.style(ui.Style {
+        color: .Some(c_muted())
+        font: ui.Font { scale: 0.82, face: ui.FACE_REGULAR }
+    })
+    let orb_size = 280.0
+    v.col("orb_card", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0, style: card_st }) { mut v =>
+        v.stack("orb_stack", ui.Box { w: .Fixed(orb_size), h: .Fixed(orb_size), align: .Center, justify: .Center }) { mut v =>
+            v.canvas("orb_canvas", ui.Size { w: orb_size, h: orb_size }) { mut c, _ =>
+                paint_breath_orb(mut c, ro, s.breath_running, orb_size, orb_size)
+            }
+            v.col("orb_label", ui.Box { w: .Fixed(orb_size), h: .Fixed(orb_size), align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+                v.text("phase", ro.phase_label, phase_st)
+                v.text("secs", "${format_tenths(ro.remaining_tenths)}s", secs_st)
+            }
+        }
+        v.text("caption", p.caption, cap_st)
+    }
+
+    // Stats row
+    let calm_mins = s.breath_total_ms / 60_000u64
+    let bpm_t = breath_bpm_tenths(p)
+    v.row("b_stats", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        draw_stat_card(mut v, "st_cycles", "CYCLES", format_two(s.breath_cycles), c_text())
+        draw_stat_card(mut v, "st_mins", "CALM MIN", format_two(calm_mins), c_cyan())
+        draw_stat_card(mut v, "st_bpm", "TEMPO", "${format_tenths(bpm_t)} bpm", c_emerald())
+    }
+
+    // Primary controls
+    v.row("b_actions", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let cta = if s.breath_running { "Pause Session" } else { "Begin Session" }
+        draw_action_btn(mut v, "btn_toggle", cta, c_crimson(), c_white(), c_crimson(), true, .ToggleBreath)
+        draw_action_btn(mut v, "btn_reset", "Reset", c_surface2(), c_text(), c_border(), false, .ResetBreath)
+    }
+
+    let foot_st = v.style(ui.Style {
+        color: .Some(c_subtle())
+        font: ui.Font { scale: 0.78, face: ui.FACE_REGULAR }
+    })
+    v.text("foot", "Pure Blood · Native Vulkan 1.1 · Zero Java UI", foot_st)
+}
+
+priv fn paint_focus_ring(mut c: ui.canvas.Ctx, progress: f32, running: bool, w: f32, h: f32) {
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+    let r = (if w < h { w } else { h }) * 0.42
+    let pi: f32 = 3.14159265
+    let tau: f32 = 6.28318530
+    let start = -pi * 0.5
+    c.arc(center, r, 0.0, tau, ui.canvas.StrokeStyle { width: 12.0, ink: ui.Color.srgb(30u8, 37u8, 54u8, 1.0) })
+    let clamped = if progress < 0.0 { 0.0 } else if progress > 1.0 { 1.0 } else { progress }
+    let sweep = tau * clamped
+    if sweep > 0.02 {
+        c.arc(center, r, start, start + sweep, ui.canvas.StrokeStyle { width: 12.0, ink: c_cyan(), caps: ui.CAP_ROUND })
+    }
+    if running {
+        c.arc(center, r + 14.0, 0.0, 1.1, ui.canvas.StrokeStyle {
+            width: 2.0
+            ink: ui.Color.srgb(56u8, 189u8, 248u8, 0.65)
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Spin { rad_per_s: 0.7 }
+        })
+    }
+    let tip_a = start + sweep
+    let tx = cx + std.f32.cos(tip_a) * r
+    let ty = cy + std.f32.sin(tip_a) * r
+    c.arc(ui.canvas.Pt.new(tx, ty), 5.0, 0.0, tau, ui.canvas.StrokeStyle { width: 5.0, ink: c_white() })
+}
+
+priv fn draw_focus_tab(s: App, mut v: ui.View<Msg>) {
+    v.row("f_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        for i in 0..4u8 {
+            draw_chip(mut v, "fp_${i}", focus_preset_label(i), s.focus_preset == i, c_cyan_soft(), c_cyan(), .SelectFocusPreset(i))
+        }
+    }
+
+    let elapsed = if s.focus_total_ms > s.focus_remaining_ms { s.focus_total_ms - s.focus_remaining_ms } else { 0u64 }
+    let progress = if s.focus_total_ms > 0u64 { elapsed.to_f32() / s.focus_total_ms.to_f32() } else { 0.0 }
+    let pct = (progress * 100.0).to_u64()
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 28.0
+        corners: .Squircle
+        pad: ui.Insets.all(18.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(c_cyan())
+        font: ui.Font { scale: 0.82, face: ui.FACE_SEMIBOLD }
+    })
+    let clock_st = v.style(ui.Style {
+        color: .Some(c_text())
+        font: ui.Font { scale: 2.9, face: ui.FACE_BOLD }
+    })
+    let pct_st = v.style(ui.Style {
+        color: .Some(c_muted())
+        font: ui.Font { scale: 0.85, face: ui.FACE_MEDIUM }
+    })
+    let note_st = v.style(ui.Style {
+        color: .Some(c_subtle())
+        font: ui.Font { scale: 0.8, face: ui.FACE_REGULAR }
+    })
+
+    let ring_size = 280.0
+    v.col("focus_card", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0, style: card_st }) { mut v =>
+        v.stack("ring_stack", ui.Box { w: .Fixed(ring_size), h: .Fixed(ring_size), align: .Center, justify: .Center }) { mut v =>
+            v.canvas("ring_canvas", ui.Size { w: ring_size, h: ring_size }) { mut c, _ =>
+                paint_focus_ring(mut c, progress, s.focus_running, ring_size, ring_size)
+            }
+            v.col("ring_text", ui.Box { w: .Fixed(ring_size), h: .Fixed(ring_size), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                v.text("mode", focus_preset_name(s.focus_preset), lbl_st)
+                v.text("clock", format_mmss(s.focus_remaining_ms), clock_st)
+                v.text("pct", "${pct}% COMPLETE", pct_st)
+            }
+        }
+        v.text("note", "State persists across rotation via Blood snapshot", note_st)
+    }
+
+    v.row("f_stats", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        draw_stat_card(mut v, "fs_count", "COMPLETED TODAY", "${s.focus_sessions_today} Sessions", c_text())
+        draw_stat_card(mut v, "fs_mins", "FOCUSED TIME", "${s.focus_minutes_today} min", c_emerald())
+    }
+
+    v.row("f_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        let cta = if s.focus_running { "Pause" } else { "Start Focus" }
+        draw_action_btn(mut v, "f_toggle", cta, c_cyan(), c_ink_dark(), c_cyan(), true, .ToggleFocus)
+        draw_action_btn(mut v, "f_plus5", "+5m", c_surface2(), c_text(), c_border(), false, .AddFiveMin)
+        draw_action_btn(mut v, "f_reset", "Reset", c_surface2(), c_muted(), c_border(), false, .ResetFocus)
+    }
+}
+
+priv fn paint_constellation(mut c: ui.canvas.Ctx, s: App, w: f32, h: f32) {
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let ax = if s.orbit_active { s.orbit_x } else { cx }
+    let ay = if s.orbit_active { s.orbit_y } else { cy }
+    let t = s.orbit_time_s
+    let tau: f32 = 6.28318530
+    let track = ui.Color.srgb(30u8, 41u8, 59u8, 1.0)
+    let track2 = ui.Color.srgb(51u8, 65u8, 85u8, 1.0)
+
+    c.arc(ui.canvas.Pt.new(cx, cy), 82.0, 0.0, tau, ui.canvas.StrokeStyle { width: 1.5, ink: track })
+    c.arc(ui.canvas.Pt.new(cx, cy), 48.0, 0.0, tau, ui.canvas.StrokeStyle { width: 1.0, ink: track2 })
+
+    // Attractor halo
+    c.arc(ui.canvas.Pt.new(ax, ay), 10.0, 0.0, tau, ui.canvas.StrokeStyle { width: 6.0, ink: c_crimson() })
+    c.arc(ui.canvas.Pt.new(ax, ay), 18.0, 0.0, tau, ui.canvas.StrokeStyle { width: 1.5, ink: c_crimson_glow() })
+
+    // 10 orbiting particles with glowing connector lines to the attractor
+    for i in 0..10u64 {
+        let fi = i.to_f32()
+        let ring_r = if (i % 2u64) == 0u64 { 82.0 } else { 48.0 }
+        let speed = if (i % 2u64) == 0u64 { 0.75 + fi * 0.05 } else { -1.1 - fi * 0.04 }
+        let angle = t * speed + fi * 0.6283
+        let bx = cx + std.f32.cos(angle) * ring_r
+        let by = cy + std.f32.sin(angle) * ring_r
+        let pull = if s.orbit_active { 0.34 } else { 0.0 }
+        let px = bx + (ax - bx) * pull
+        let py = by + (ay - by) * pull
+        let ink = if (i % 3u64) == 0u64 { c_cyan() } else if (i % 3u64) == 1u64 { c_emerald() } else { c_amber() }
+        let line_ink = ui.Color.srgb(56u8, 189u8, 248u8, 0.22)
+        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(px, py), ui.canvas.StrokeStyle { width: 1.0, ink: line_ink })
+        c.arc(ui.canvas.Pt.new(px, py), 4.0, 0.0, tau, ui.canvas.StrokeStyle { width: 4.0, ink })
+    }
+}
+
+priv fn draw_lab_tab(s: App, mut v: ui.View<Msg>) {
+    // Reaction Speed Lab hero card
+    let (r_bg, r_border, r_accent, r_title, r_sub) = if s.react_phase == REACT_WAITING {
+        (c_crimson_soft(), c_crimson(), c_crimson_glow(), "WAIT FOR GREEN...", "Hold steady — tap only when the card turns emerald.")
+    } else if s.react_phase == REACT_GO {
+        (c_emerald(), c_emerald(), c_ink_dark(), "TAP NOW!", "React immediately!")
+    } else if s.react_phase == REACT_TOO_SOON {
+        (c_amber_soft(), c_amber(), c_amber(), "TOO SOON!", "False start — tap to try again.")
+    } else if s.react_phase == REACT_RESULT {
+        (c_emerald_soft(), c_emerald(), c_emerald(), "${s.react_last_ms} ms", reaction_verdict(s.react_last_ms))
+    } else {
+        (c_surface(), c_border(), c_cyan(), "TAP TO START", "Test your reflex latency with monotonic ns timing.")
+    }
+
+    let r_card_st = v.style(ui.Style {
+        bg: .Some(r_bg)
+        border: .Some(r_border)
+        border_w: 1.5
+        radius: 24.0
+        corners: .Squircle
+        pad: ui.Insets.all(20.0)
+        animate: true
+    })
+    let r_kicker_st = v.style(ui.Style {
+        color: .Some(if s.react_phase == REACT_GO { c_ink_dark() } else { r_accent })
+        font: ui.Font { scale: 0.78, face: ui.FACE_BOLD }
+    })
+    let r_hero_st = v.style(ui.Style {
+        color: .Some(if s.react_phase == REACT_GO { c_ink_dark() } else { c_text() })
+        font: ui.Font { scale: 2.4, face: ui.FACE_BOLD }
+    })
+    let r_sub_st = v.style(ui.Style {
+        color: .Some(if s.react_phase == REACT_GO { c_ink_dark() } else if s.react_phase == REACT_RESULT { c_emerald_text() } else { c_muted() })
+        font: ui.Font { scale: 0.88, face: ui.FACE_REGULAR }
+    })
+    let mini_lbl = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { scale: 0.72, face: ui.FACE_SEMIBOLD } })
+    let mini_best = v.style(ui.Style { color: .Some(c_emerald()), font: ui.Font { scale: 1.05, face: ui.FACE_BOLD } })
+    let mini_avg = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { scale: 1.05, face: ui.FACE_BOLD } })
+
+    v.col("react_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: r_card_st }) { mut v =>
+        v.on_click(.TapReaction)
+        v.text("rk", "REACTION SPEED LAB", r_kicker_st)
+        v.text("rh", r_title, r_hero_st)
+        v.text("rs", r_sub, r_sub_st)
+
+        // Sparkline bars + Best/Avg stats
+        v.row("r_foot", ui.Box { w: .Fill, h: .Fixed(50.0), align: .End, gap: 12.0 }) { mut v =>
+            v.row("bars", ui.Box { w: .Fill, h: .Fixed(46.0), align: .End, gap: 6.0 }) { mut v =>
+                let n = s.react_count.to_u64()
+                for i in 0..8u64 {
+                    let ms = if i < n { s.react_history[i].to_u64() } else { 0u64 }
+                    let bh = if ms == 0u64 {
+                        6.0
+                    } else if ms >= 420u64 {
+                        12.0
+                    } else {
+                        let raw = ((450u64 - ms).to_f32() * 0.14)
+                        if raw < 12.0 { 12.0 } else if raw > 44.0 { 44.0 } else { raw }
+                    }
+                    let is_latest = n > 0u64 && i + 1u64 == n
+                    let bar_col = if ms == 0u64 {
+                        c_surface2()
+                    } else if is_latest {
+                        c_emerald()
+                    } else {
+                        ui.Color.srgb(21u8, 94u8, 71u8, 1.0)
+                    }
+                    let b_st = v.style(ui.Style { bg: .Some(bar_col), radius: 4.0 })
+                    v.rect("b_${i}", ui.Box { w: .Fixed(14.0), h: .Fixed(bh), style: b_st })
+                }
+            }
+            v.col("best_col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("bl", "BEST", mini_lbl)
+                v.text("bv", if s.react_best_ms > 0u64 { "${s.react_best_ms} ms" } else { "--" }, mini_best)
+            }
+            v.col("avg_col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                let avg = reaction_avg_ms(s)
+                v.text("al", "AVG", mini_lbl)
+                v.text("av", if avg > 0u64 { "${avg} ms" } else { "--" }, mini_avg)
+            }
+        }
+    }
+
+    // Vulkan Constellation GPU canvas card
+    let orbit_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 24.0
+        corners: .Squircle
+        pad: ui.Insets.all(18.0)
+    })
+    let ok_st = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { scale: 0.78, face: ui.FACE_BOLD } })
+    let fps_st = v.style(ui.Style { color: .Some(c_emerald()), font: ui.Font { scale: 0.85, face: ui.FACE_BOLD } })
+    let tip_st = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { scale: 0.8, face: ui.FACE_REGULAR } })
+    let fps_i = (s.fps_ema + 0.5).to_u64()
+    let dt_tenths = (s.dt_ms_ema * 10.0 + 0.5).to_u64()
+
+    v.col("orbit_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: orbit_st }) { mut v =>
+        v.row("orbit_head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("oh", "VULKAN CONSTELLATION", ok_st)
+            v.space()
+            v.text("ofps", "${fps_i} FPS", fps_st)
+        }
+        v.canvas("orbit_canvas", ui.Size { w: 332.0, h: 196.0 }) { mut c, _ =>
+            paint_constellation(mut c, s, 332.0, 196.0)
+        }
+        v.text("orbit_tip", "Tap or drag inside the canvas to attract nodes", tip_st)
+    }
+
+    // Engine info strip
+    let info_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 20.0
+        corners: .Squircle
+        pad: ui.Insets.xy(16.0, 14.0)
+    })
+    let ik_st = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { scale: 0.7, face: ui.FACE_SEMIBOLD } })
+    let iv_w = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { scale: 1.02, face: ui.FACE_BOLD } })
+    let iv_c = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { scale: 1.02, face: ui.FACE_BOLD } })
+    let iv_e = v.style(ui.Style { color: .Some(c_emerald()), font: ui.Font { scale: 1.02, face: ui.FACE_BOLD } })
+    v.row("info_strip", ui.Box { w: .Fill, h: .Hug, style: info_st }) { mut v =>
+        v.col("ic1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("k", "ENGINE", ik_st)
+            v.text("v", "Blood 0.0.22", iv_w)
+        }
+        v.col("ic2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("k", "RENDERER", ik_st)
+            v.text("v", "Vulkan 1.1", iv_c)
+        }
+        v.col("ic3", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("k", "FRAME", ik_st)
+            v.text("v", "${format_tenths(dt_tenths)} ms", iv_e)
+        }
+    }
+}
+
+priv fn draw_tab_item(mut v: ui.View<Msg>, key: str, label: str, tab_id: u8, active: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { c_crimson_soft() } else { ui.Color.clear() })
+        border: .Some(if active { c_crimson() } else { ui.Color.clear() })
+        border_w: if active { 1.0 } else { 0.0 }
+        radius: 18.0
+        corners: .Squircle
+        pad: ui.Insets.xy(8.0, 8.0)
+        animate: true
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(if active { c_crimson() } else { c_subtle() })
+        corners: .Capsule
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { c_text() } else { c_muted() })
+        font: ui.Font { scale: 0.85, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM } }
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(52.0), align: .Center, justify: .Center, gap: 4.0, style: st }) { mut v =>
+        v.on_click(.SelectTab(tab_id))
+        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st })
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn draw_tabbar(s: App, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 24.0
+        corners: .Squircle
+        pad: ui.Insets.all(6.0)
+    })
+    v.row("tabbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: bar_st }) { mut v =>
+        draw_tab_item(mut v, "tab_breathe", "Breathe", TAB_BREATHE, s.tab == TAB_BREATHE)
+        draw_tab_item(mut v, "tab_focus", "Focus", TAB_FOCUS, s.tab == TAB_FOCUS)
+        draw_tab_item(mut v, "tab_lab", "Lab", TAB_LAB, s.tab == TAB_LAB)
+    }
+}
+
+pub fn app_draw(s: App, mut v: ui.View<Msg>) {
+    let top_pad = if s.inset_top < 20.0 { 20.0 } else { s.inset_top + 10.0 }
+    let bot_pad = if s.inset_bottom < 16.0 { 16.0 } else { s.inset_bottom + 10.0 }
+    let root_st = v.style(ui.Style {
+        bg: .Some(c_bg())
+        pad: ui.Insets { left: 20.0, top: top_pad, right: 20.0, bottom: bot_pad }
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: root_st }) { mut v =>
+        draw_header(s, mut v)
+        if s.tab == TAB_BREATHE {
+            draw_breathe_tab(s, mut v)
+        } else if s.tab == TAB_FOCUS {
+            draw_focus_tab(s, mut v)
+        } else {
+            draw_lab_tab(s, mut v)
+        }
+        v.space()
+        draw_tabbar(s, mut v)
+    }
+}

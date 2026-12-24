@@ -1,0 +1,185 @@
+/// Android `BloodView` JNI entrypoints for Pulse.
+/// Bridges `org.bloodlang.ui.BloodView` callbacks directly to `ui.android.Surface<Msg>`.
+namespace pulse
+
+extern service AndroidBridge {
+    fn register_view(vm: u64) -> i32 = "blood_android_register_view";
+    fn slot_alloc(bytes: u64) -> u64 = "pulse_slot_alloc";
+    fn slot_handle() -> u64 = "pulse_slot_handle";
+    fn slot_ptr(handle: u64) -> u64 = "pulse_slot_ptr";
+    fn slot_free(handle: u64) = "pulse_slot_free";
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { AndroidBridge } {
+    let _ = reserved
+    AndroidBridge.register_view(vm)
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    provide { std.Unsafe } {
+        provide { AndroidBridge } {
+            let ptr = AndroidBridge.slot_alloc(std.mem.size_of<App>())
+            if ptr == 0u64 { return 0u64 }
+            let app = decode_snapshot(snapshot)
+            let dst = std.ffi.MutPtr.from_raw<App>(ptr)
+            dst.write(app)
+            AndroidBridge.slot_handle()
+        }
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    provide { AndroidBridge } {
+        let ptr = AndroidBridge.slot_ptr(handle)
+        if ptr == 0u64 { return false }
+        AndroidBridge.slot_free(handle)
+        true
+    }
+}
+
+priv fn update_orbit_pointer(mut app: App, surface: ui.android.Surface<Msg>, kind: u32, a: i32, b: i32) {
+    if app.tab != TAB_LAB { return }
+    let px = a.to_f32() / 16.0
+    let py = b.to_f32() / 16.0
+    let canvas_id = ui.key("root").child("orbit_card").child("orbit_canvas")
+    let .Some(rect) = surface.inner.window.rect_of(canvas_id) else { return }
+    if kind == ui.engine.EV_DOWN || kind == ui.engine.EV_MOVE {
+        if ui.Rect.contains(rect, px, py) {
+            app.orbit_x = px - rect.x
+            app.orbit_y = py - rect.y
+            app.orbit_active = true
+        }
+    } else if kind == ui.engine.EV_UP {
+        app.orbit_active = false
+    }
+}
+
+priv fn prepare_surface(app: App, handle: u64, reduce_motion: bool) -> ui.android.Surface<Msg> needs { ui.WindowHost } {
+    let surface = ui.android.Surface.new<Msg>(256u64, ui.tokens.Theme.Dark)
+    if reduce_motion {
+        surface.inner.window.prefer(.Reduced)
+    }
+    let insets = ui.android.Insets { left: 0.0, top: app.inset_top, right: 0.0, bottom: app.inset_bottom }
+    let _ = surface.set_insets(insets)
+    let resize_ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_RESIZE
+        mods: 0u32
+        a: (app.vp_w * 16.0).to_i32()
+        b: (app.vp_h * 16.0).to_i32()
+        t_ns: app.now_ns
+    }
+    let tmp = app
+    ui.android.route_with(mut surface.inner.window, mut tmp, resize_ev, app_draw, app_on)
+    let _ = surface.inner.window.step_with(tmp, mut surface.inner.shell, ui.OutlineText {}, app_draw)
+    let _ = handle
+    move surface
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 {
+    provide { std.Unsafe } {
+        provide { AndroidBridge, ui.WindowHost } {
+            let ptr = AndroidBridge.slot_ptr(handle)
+            if ptr == 0u64 { return 0u32 }
+            let slot = std.ffi.MutPtr.from_raw<App>(ptr)
+            let app = slot.read()
+
+            let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+            let surface = prepare_surface(app, handle, reduce_motion)
+
+            if kind == ui.android.EV_EDGES {
+                if ui.android.Edges.decode(text) is .Some(edges) {
+                    let combined = edges.combined()
+                    app.inset_top = combined.top
+                    app.inset_bottom = combined.bottom
+                    let _ = surface.set_insets(combined)
+                    surface.inner.window.invalidate()
+                }
+            } else if kind == ui.engine.EV_RESIZE {
+                if a > 0 { app.vp_w = a.to_f32() / 16.0 }
+                if b > 0 { app.vp_h = b.to_f32() / 16.0 }
+                ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
+            } else if kind == ui.engine.EV_TICK {
+                let _ = app_advance(mut app, now_ns)
+                surface.inner.window.invalidate()
+                ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
+                surface.frame_with(app, handle, app_draw)
+            } else {
+                if kind == ui.engine.EV_UP && app.pressed_id_bits != 0u64 {
+                    let _ = surface.inner.window.eph.press_to(ui.Id { bits: app.pressed_id_bits })
+                    app.pressed_id_bits = 0u64
+                }
+                update_orbit_pointer(mut app, surface, kind, a, b)
+                ui.android.route_with(mut surface.inner.window, mut app, ev, app_draw, app_on)
+                if kind == ui.engine.EV_DOWN {
+                    app.pressed_id_bits = surface.inner.window.eph.press.bits
+                }
+                if kind == ui.engine.EV_KEY && a == ui.engine.HOST_KEY_ESCAPE && app.tab != TAB_BREATHE {
+                    app.tab = TAB_BREATHE
+                    app.dirty = true
+                    surface.inner.window.invalidate()
+                }
+            }
+
+            let dirty = app.dirty
+            app.dirty = false
+            let flags = surface.requests(0u32, dirty)
+            let flags_anim = if app_wants_anim(app) {
+                flags | ui.android.REQ_WANTS_FRAME
+            } else {
+                flags
+            }
+            let flags_back = if app.tab != TAB_BREATHE {
+                flags_anim | ui.android.REQ_BACK
+            } else {
+                flags_anim
+            }
+            slot.write(app)
+            flags_back
+        }
+    }
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    provide { std.Unsafe } {
+        provide { AndroidBridge } {
+            let ptr = AndroidBridge.slot_ptr(handle)
+            if ptr == 0u64 { return 0u64 }
+            let slot = std.ffi.MutPtr.from_raw<App>(ptr)
+            let app = slot.read()
+            encode_snapshot(app, mut out)
+        }
+    }
+}
+
+@export("blood_android_reader")
+pub fn android_reader(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0u64
+}
+
+@export("blood_android_editor")
+pub fn android_editor(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0u64
+}
+
+/// Host desktop entry stub for `blood run` / manifest `entry`.
+pub fn main() -> u8 {
+    0u8
+}
