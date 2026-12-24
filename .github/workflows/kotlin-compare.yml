@@ -1,0 +1,37 @@
+name: Build Kotlin comparison APK
+
+on:
+  push:
+    paths:
+      - "pulse-kotlin/**"
+      - ".github/workflows/kotlin-compare.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pulse-kotlin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build Kotlin APK
+        run: gradle --no-daemon assembleDebug
+      - name: Record package size
+        run: |
+          stat -c 'kotlin_debug_apk_bytes=%s' app/build/outputs/apk/debug/app-debug.apk
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulse-kotlin-debug
+          path: pulse-kotlin/app/build/outputs/apk/debug/app-debug.apk
