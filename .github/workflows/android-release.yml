@@ -85,10 +85,10 @@ jobs:
             blood pkg lock
           fi
           blood check
-          blood test 'pulse_tests.breath*' --engine vm
-          blood test 'pulse_tests.focus*' --engine vm
-          blood test 'pulse_tests.reaction*' --engine vm
-          blood test 'pulse_tests.snapshot*' --engine vm
+          blood test -k 'breath patterns cycle cleanly' --engine vm
+          blood test -k 'focus timer counts down' --engine vm
+          blood test -k 'reaction speed lab records scores' --engine vm
+          blood test -k 'snapshot codec round-trips' --engine vm
 
       - name: Build Android arm64 libapp.so with Blood
         run: |
