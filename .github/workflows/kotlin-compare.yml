@@ -26,7 +26,7 @@ jobs:
         with:
           gradle-version: "8.9"
       - name: Build Kotlin APK
-        run: gradle --no-daemon assembleRelease
+        run: gradle --no-daemon testReleaseUnitTest assembleRelease
       - name: Sign Kotlin release APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
