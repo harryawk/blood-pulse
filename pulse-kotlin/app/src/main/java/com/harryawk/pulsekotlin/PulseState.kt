@@ -1,12 +1,6 @@
 package com.harryawk.pulsekotlin
 
 import android.os.Bundle
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import kotlin.random.Random
 
 const val TAB_BREATHE = 0
@@ -50,38 +44,38 @@ fun breathReadout(p: BreathPattern, elapsed: Long, running: Boolean): BreathRead
     return BreathReadout("REST", (p.hold2 - (ex - p.exhale) + 50) / 100, 0f, cycle, false)
 }
 
-/** Same state machine as state.blood; each field is Compose state so only its readers update. */
+/** Same state machine as state.blood. */
 class PulseState {
-    var tab by mutableIntStateOf(TAB_BREATHE)
+    var tab = TAB_BREATHE
     var nowNs = 0L
     private var lastTickNs = 0L
-    var frameMs by mutableFloatStateOf(8.3f)
-    var fps by mutableFloatStateOf(60f)
+    var frameMs = 8.3f
+    var fps = 60f
 
-    var pattern by mutableIntStateOf(0)
-    var breathRunning by mutableStateOf(true)
-    var breathElapsed by mutableLongStateOf(0L)
-    var breathCycles by mutableLongStateOf(0L)
-    var breathTotal by mutableLongStateOf(0L)
+    var pattern = 0
+    var breathRunning = true
+    var breathElapsed = 0L
+    var breathCycles = 0L
+    var breathTotal = 0L
 
-    var preset by mutableIntStateOf(1)
-    var focusRunning by mutableStateOf(false)
-    var focusTotal by mutableLongStateOf(1_500_000L)
-    var focusRemaining by mutableLongStateOf(1_500_000L)
-    var focusSessions by mutableLongStateOf(0L)
-    var focusMinutes by mutableLongStateOf(0L)
+    var preset = 1
+    var focusRunning = false
+    var focusTotal = 1_500_000L
+    var focusRemaining = 1_500_000L
+    var focusSessions = 0L
+    var focusMinutes = 0L
 
-    var react by mutableStateOf(React.IDLE)
+    var react = React.IDLE
     private var reactWaitNs = 0L
     private var reactGoNs = 0L
-    var reactLast by mutableIntStateOf(0)
-    var reactBest by mutableIntStateOf(0)
-    var reactHistory by mutableStateOf(emptyList<Int>())
+    var reactLast = 0
+    var reactBest = 0
+    var reactHistory = emptyList<Int>()
 
-    var orbitX by mutableFloatStateOf(0f)
-    var orbitY by mutableFloatStateOf(0f)
-    var orbitActive by mutableStateOf(false)
-    var clock by mutableFloatStateOf(0f)
+    var orbitX = 0f
+    var orbitY = 0f
+    var orbitActive = false
+    var clock = 0f
 
     val wantsFrames: Boolean
         get() = (tab == TAB_BREATHE && breathRunning) || (tab == TAB_FOCUS && focusRunning) ||

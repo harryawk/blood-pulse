@@ -1,1 +1,1 @@
-# Keep Android entry points and Compose generated code handled by consumer rules.
+# Keep Android entry points handled by consumer rules.
