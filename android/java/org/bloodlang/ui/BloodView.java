@@ -45,7 +45,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
     private static final int EDGES = 257, PINCH = 259;
-    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
+    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64, APP = 1 << 16;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
     private final ViewConfiguration config;
@@ -221,23 +221,34 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (token != 0) restored = save(token);
     }
 
-    @Override protected Parcelable onSaveInstanceState() {
-        if (worker != null) {
+    /** Set the state to open with. Call before the view is attached. */
+    public void restoreState(byte[] state) {
+        restored = state;
+    }
+
+    /** The app's current state, or its last snapshot if the app is busy for longer than `waitMs`. */
+    public byte[] saveState(long waitMs) {
+        Handler owner = worker;
+        if (owner != null) {
             CountDownLatch saved = new CountDownLatch(1);
-            worker.post(() -> {
+            owner.post(() -> {
                 snapshot();
                 saved.countDown();
             });
-            // Give an idle app one frame to save; otherwise use the last snapshot.
             try {
-                saved.await(16, TimeUnit.MILLISECONDS);
+                saved.await(waitMs, TimeUnit.MILLISECONDS);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
+        return restored;
+    }
+
+    @Override protected Parcelable onSaveInstanceState() {
         Bundle state = new Bundle();
         state.putParcelable("view", super.onSaveInstanceState());
-        state.putByteArray("snapshot", restored);
+        // Give an idle app one frame to save.
+        state.putByteArray("snapshot", saveState(16));
         return state;
     }
 
@@ -514,7 +525,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return flags;
     }
 
+    private volatile Runnable appRequest;
+
+    /** Run `action` on the main thread when the app returns the APP flag. */
+    public void onAppRequest(Runnable action) {
+        appRequest = action;
+    }
+
     private void reportBack(Handler owner, int flags) {
+        if ((flags & APP) != 0 && appRequest != null) main.post(appRequest);
         boolean enabled = (flags & BACK) != 0;
         if (enabled != requestedBack) {
             requestedBack = enabled;

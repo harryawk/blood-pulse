@@ -40,6 +40,7 @@ public final class MainActivity extends Activity {
         BloodView view = new BloodView(this, window);
         view.setId(BLOOD_VIEW_ID);
         view.setDarkStatusBarIcons(false);
+        Updater.attach(this, view);
         setContentView(view);
     }
 }

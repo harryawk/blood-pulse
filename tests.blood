@@ -64,6 +64,26 @@ test "reaction speed lab records scores, best, and average" {
     assert pulse.reaction_avg_ms(app) == 195u64
 }
 
+test "update starts once, and again only after a failure" {
+    let app = pulse.App.default()
+    let cmds = ui.Cmds.new<pulse.Msg>()
+    cmds = pulse.app_on(mut app, .InstallUpdate, move cmds)
+    assert !app.update_requested
+
+    app.update = pulse.UPDATE_AVAILABLE
+    cmds = pulse.app_on(mut app, .InstallUpdate, move cmds)
+    assert app.update_requested
+    assert app.update == pulse.UPDATE_PROGRESS
+
+    app.update_requested = false
+    cmds = pulse.app_on(mut app, .InstallUpdate, move cmds)
+    assert !app.update_requested
+
+    app.update = pulse.UPDATE_FAILED
+    cmds = pulse.app_on(mut app, .InstallUpdate, move cmds)
+    assert app.update_requested
+}
+
 test "snapshot codec round-trips all persistent fields" {
     let app = pulse.App.default()
     app.tab = pulse.TAB_LAB

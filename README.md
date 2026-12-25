@@ -16,6 +16,10 @@ All app state, layout, GPU canvas drawing, timing, PRNG, and snapshot serializat
 
 Grab the signed `arm64-v8a` APK from the **[Releases](../../releases)** page (requires Android 9 / API 28+, `arm64-v8a`, Vulkan 1.1).
 
+From v1.0.3 the app updates itself: it checks the latest GitHub release when it opens and shows an **UPDATE** button in the header (`Updater.java`).
+
+To release, raise `versionCode` and `versionName` in `android/AndroidManifest.xml`, rewrite `RELEASE_NOTES.md`, and push a matching tag such as `v1.0.4`. Pushing to `main` does not publish.
+
 ## Project Structure
 
 | File | Purpose |

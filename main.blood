@@ -5,6 +5,9 @@ extern service AndroidBridge {
     fn register_view(vm: u64) -> i32 = "blood_android_register_view";
 }
 
+/// Read by BloodView.java: run the action set with onAppRequest.
+const REQ_APP: u32 = 65536u32
+
 pub struct Live {
     app: App
     surface: ui.android.Surface<Msg>
@@ -56,6 +59,10 @@ priv fn Live.handle(mut l: Live, handle: u64, ev: ui.engine.HostEvent, reduce_mo
             let _ = l.surface.set_insets(combined)
             l.surface.inner.window.invalidate()
         }
+    } else if ev.kind == ui.android.EV_EXTERNAL {
+        l.app.update = ev.a.to_u64()
+        l.app.dirty = true
+        l.surface.inner.window.invalidate()
     } else if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE && l.app.tab != TAB_BREATHE {
         l.app.tab = TAB_BREATHE
         l.app.dirty = true
@@ -74,6 +81,8 @@ priv fn Live.handle(mut l: Live, handle: u64, ev: ui.engine.HostEvent, reduce_mo
     if app_wants_anim(l.app) || dirty { flags = flags | ui.android.REQ_WANTS_FRAME }
     if ev.kind == ui.engine.EV_DOWN && l.app.orbit_active { flags = flags | ui.android.REQ_DRAGGING }
     if l.app.tab != TAB_BREATHE { flags = flags | ui.android.REQ_BACK }
+    if l.app.update_requested { flags = flags | REQ_APP }
+    l.app.update_requested = false
     flags
 }
 

@@ -15,6 +15,13 @@ pub const REACT_GO: u8 = 2u8
 pub const REACT_TOO_SOON: u8 = 3u8
 pub const REACT_RESULT: u8 = 4u8
 
+// Update states sent by Updater.java; UPDATE_PROGRESS + n is a download at n percent.
+pub const UPDATE_NONE: u64 = 0u64
+pub const UPDATE_AVAILABLE: u64 = 1u64
+pub const UPDATE_INSTALLING: u64 = 2u64
+pub const UPDATE_FAILED: u64 = 3u64
+pub const UPDATE_PROGRESS: u64 = 100u64
+
 pub const NS_PER_MS: u64 = 1_000_000u64
 pub const NS_PER_SEC: u64 = 1_000_000_000u64
 
@@ -30,6 +37,7 @@ pub enum Msg {
     ResetFocus
     TapReaction
     ResetOrbit
+    InstallUpdate
 }
 
 @derive(Eq)
@@ -225,6 +233,10 @@ pub struct App {
     pub orbit_y: f32 = 0.0
     pub orbit_active: bool = false
     pub orbit_time_s: f32 = 0.0
+
+    // App update, not part of the snapshot
+    pub update: u64 = UPDATE_NONE
+    pub update_requested: bool = false
 }
 
 pub fn App.default() -> App {
@@ -418,6 +430,13 @@ pub fn app_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             s.orbit_x = 0.0
             s.orbit_y = 0.0
             s.orbit_active = false
+        }
+        .InstallUpdate => {
+            if s.update == UPDATE_AVAILABLE || s.update == UPDATE_FAILED {
+                s.update = UPDATE_PROGRESS
+                s.update_requested = true
+                s.dirty = true
+            }
         }
     }
     move cmds

@@ -23,6 +23,30 @@ priv fn c_subtle() -> ui.Color { ui.Color.srgb(88u8, 98u8, 118u8, 1.0) }
 priv fn c_ink_dark() -> ui.Color { ui.Color.srgb(6u8, 19u8, 28u8, 1.0) }
 priv fn c_white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
 
+priv fn draw_update_button(s: App, mut v: ui.View<Msg>) {
+    let ready = s.update == UPDATE_AVAILABLE
+    let failed = s.update == UPDATE_FAILED
+    let label = if ready { "UPDATE" }
+        else if failed { "RETRY" }
+        else if s.update == UPDATE_INSTALLING { "INSTALLING" }
+        else { "${s.update - UPDATE_PROGRESS}%" }
+    let st = v.style(ui.Style {
+        bg: .Some(if ready { c_emerald() } else if failed { c_amber_soft() } else { c_emerald_soft() })
+        border: .Some(if failed { c_amber() } else { c_emerald() })
+        border_w: 1.0
+        corners: .Capsule
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(if ready { c_ink_dark() } else if failed { c_amber() } else { c_emerald_text() })
+        font: ui.Font { scale: 0.86, face: ui.FACE_SEMIBOLD }
+    })
+    v.row("update", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if ready || failed { v.on_click(.InstallUpdate) }
+        v.text("lbl", label, txt_st)
+    }
+}
+
 priv fn draw_header(s: App, mut v: ui.View<Msg>) {
     let badge_text = if s.tab == TAB_BREATHE {
         "BLOOD GPU"
@@ -61,12 +85,16 @@ priv fn draw_header(s: App, mut v: ui.View<Msg>) {
         color: .Some(badge_fg)
         font: ui.Font { scale: 0.78, face: ui.FACE_SEMIBOLD }
     })
-    v.row_rev("header", s.tab.to_u64() + s.focus_sessions_today * 4u64, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+    v.row_rev("header", s.tab.to_u64() + 4u64 * (s.update + 256u64 * s.focus_sessions_today), ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
         v.rect("brand_dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot_st })
         v.text("brand", "PULSE", brand_st)
         v.space()
-        v.row("badge", ui.Box { h: .Hug, align: .Center, style: badge_st }) { mut v =>
-            v.text("badge_txt", badge_text, badge_txt_st)
+        if s.update == UPDATE_NONE {
+            v.row("badge", ui.Box { h: .Hug, align: .Center, style: badge_st }) { mut v =>
+                v.text("badge_txt", badge_text, badge_txt_st)
+            }
+        } else {
+            draw_update_button(s, mut v)
         }
     }
 }

@@ -2,14 +2,7 @@ name: Build & Release Android APK
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v1.0.0)"
-        required: false
-        default: "v1.0.2"
 
 permissions:
   contents: write
@@ -21,11 +14,14 @@ jobs:
       BLOOD_VERSION: "0.0.22"
       ANDROID_COMPILE_SDK: "35"
       ANDROID_BUILD_TOOLS: "35.0.0"
-      APK_NAME: "pulse-v1.0.2-arm64.apk"
+      APK_NAME: "pulse-${{ github.ref_name }}-arm64.apk" # Updater.java looks for *-arm64.apk
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check that the tag matches the version in the manifest
+        run: grep -q "versionName=\"${GITHUB_REF_NAME#v}\"" android/AndroidManifest.xml
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -89,6 +85,7 @@ jobs:
           blood test -k 'focus timer counts down' --engine vm
           blood test -k 'reaction speed lab records scores' --engine vm
           blood test -k 'snapshot codec round-trips' --engine vm
+          blood test -k 'update starts once' --engine vm
 
       - name: Build Android arm64 libapp.so with Blood
         run: |
@@ -132,7 +129,7 @@ jobs:
             -cp "${AJAR}" \
             -d build/classes \
             android/java/org/bloodlang/ui/*.java \
-            android/java/com/harryawk/pulse/MainActivity.java
+            android/java/com/harryawk/pulse/*.java
 
           # 4. Dex bytecode
           "${BT}/d8" \
@@ -170,34 +167,10 @@ jobs:
           name: pulse-android-arm64
           path: build/${{ env.APK_NAME }}
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          TAG="${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.0.2' }}"
-          NOTES=$(cat <<'EOF'
-          ## Pulse v1.0.2 — Persistent Release Signing
-
-          Fixes non-responsive buttons/tabs/chips on Android (`blood_android_event` previously dropped `eph.grip` between stateless `EV_DOWN` and `EV_UP` surfaces, causing `ui.Input.Up` to skip activation).
-
-          ### Changes in v1.0.1
-          - Fixed touch tap activation across `EV_DOWN` → `EV_UP` on all buttons, pattern/preset chips, reaction card, and bottom tabs.
-          - Added `REQ_DRAGGING` on `EV_DOWN` inside the Vulkan Constellation canvas so finger drag tracks smoothly without triggering view scroll.
-          - Forces `REQ_WANTS_FRAME` immediately on any state-dirty input.
-          - Signs releases with a persistent PKCS#12 keystore stored in GitHub Actions secrets.
-
-          > Existing v1.0.0 and v1.0.1 installs use earlier temporary signing keys. This release starts a persistent signing identity for subsequent updates.
-
-          ### Install requirements
-          - Android 9.0 (API 28) or newer
-          - `arm64-v8a` CPU with Vulkan 1.1 support
-          EOF
-          )
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "build/${APK_NAME}" --clobber
-          else
-            gh release create "${TAG}" "build/${APK_NAME}" \
-              --title "Pulse ${TAG} (Blood 0.0.22 · Android arm64)" \
-              --notes "${NOTES}"
-          fi
+          gh release create "${GITHUB_REF_NAME}" "build/${APK_NAME}" \
+            --title "Pulse ${GITHUB_REF_NAME} (Blood 0.0.22 · Android arm64)" \
+            --notes-file RELEASE_NOTES.md

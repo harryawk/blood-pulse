@@ -20,7 +20,7 @@ $NDK/bin/clang.exe --target=x86_64-linux-android28 -shared -Wl,-soname,libapp.so
 $NDK/bin/llvm-strip.exe -s $W/libapp.sym.so -o $W/libapp.so
 J=/c/Users/sonof/Android/jdk/jdk-17.0.21+9/bin; AJAR=$SDK/platforms/android-36/android.jar
 rm -rf $W/classes $W/dex; mkdir -p $W/classes $W/dex
-$J/javac -nowarn --release 11 -cp $AJAR -d $W/classes android/java/org/bloodlang/ui/*.java android/java/com/harryawk/pulse/MainActivity.java
+$J/javac -nowarn --release 11 -cp $AJAR -d $W/classes android/java/org/bloodlang/ui/*.java android/java/com/harryawk/pulse/*.java
 $J/java -cp $SDK/build-tools/36.0.0/lib/d8.jar com.android.tools.r8.D8 --release --min-api 28 --lib $AJAR --output $W/dex $(find $W/classes -name '*.class')
 $SDK/build-tools/36.0.0/aapt2.exe compile --dir android/res -o $W/res.zip
 $SDK/build-tools/36.0.0/aapt2.exe link -o $W/un.apk -I $AJAR --manifest android/AndroidManifest.xml --auto-add-overlay $W/res.zip
