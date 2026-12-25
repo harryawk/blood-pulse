@@ -78,7 +78,7 @@ def one_run(pkg):
     launch = sh(f"am start -W -n {pkg}/.MainActivity")
     r = {"launch_ms": int(re.search(r"TotalTime: (\d+)", launch)[1])}
     pid = sh(f"pidof {pkg}").strip()
-    time.sleep(25)  # Android's first full GC adds 5-7 MB to any app after 10-20 s; measure past it
+    time.sleep(25)  # let startup work finish; Android's first full GC later adds 5-7 MB to any app
     for scene, taps in (("breathe", []), ("lab", ["lab"])):
         for t in taps:
             sh("input tap %d %d" % TAP[t])

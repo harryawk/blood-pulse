@@ -64,29 +64,29 @@ def scenes(R):
         text(d, (140, 420), "Same app,", 104)
         text(d, (140, 540), "two languages", 104)
         text(d, (140, 630), "Pulse in Blood and in Kotlin,", 40, MUTED, False)
-        text(d, (140, 684), "on the same Android 16 emulator", 40, MUTED, False)
+        text(d, (140, 684), "each tuned hard, on the same emulator", 40, MUTED, False)
         phones(d, img, R["clips"], n)
 
     def cpu(d, img, t, n):
         spread = [{a: f"runs: {R['min'][a][key]:.0f} to {R['max'][a][key]:.0f}%" for a in NAME} for key in ("breathe_cpu", "lab_cpu")]
-        bars(d, t, "CPU use: too close to call", "Share of one core while animating. Lower is better.",
+        bars(d, t, "CPU use: tie, then Blood", "Share of one core while animating. Lower is better.",
              [("Breathe tab", pair("breathe_cpu")), ("Lab tab", pair("lab_cpu"))], "%", lambda v: f"{v:.0f}", spread)
-        text(d, (140, 1020), "The runs overlap, so there is no clear winner. Both use 0% when paused.", 34, MUTED, False)
+        text(d, (140, 1020), "Both hold 60 fps. Runs overlap, so treat the Lab lead as small.", 34, MUTED, False)
 
     def ram(d, img, t, n):
         bars(d, t, "RAM use", "The app's share of memory (PSS). Lower is better.",
              [("Breathe tab", pair("breathe_pss")), ("Lab tab", pair("lab_pss"))], " MB", lambda v: f"{v:.1f}")
 
     def apk(d, img, t, n):
-        bars(d, t, "APK size", "Signed release downloads. Lower is better.",
-             [("Install file", {a: size[a] / 1e6 for a in size})], " MB", lambda v: f"{v:.2f}")
+        bars(d, t, "APK size", "Signed release builds for phones. Lower is better.",
+             [("Install file", {a: size[a] / 1e3 for a in size})], " KB", lambda v: f"{v:,.0f}")
 
     def verdict(d, img, t, n):
-        text(d, (140, 190), "A split result", 92)
+        text(d, (140, 190), "Kotlin wins two of three", 92)
         less = lambda g: f"{100 * (1 - min(g.values()) / max(g.values())):.0f}%"
         rows = [("RAM use", "kotlin", "Kotlin", f"{less(pair('lab_pss'))} to {less(pair('breathe_pss'))} less"),
-                ("APK size", "blood", "Blood", f"{less(size)} smaller"),
-                ("CPU use", None, "No clear winner", "")]
+                ("APK size", "kotlin", "Kotlin", f"{less(size)} smaller"),
+                ("CPU use", "blood", "Blood", f"tie on Breathe, {less(pair('lab_cpu'))} less on Lab")]
         for i, (label, app, who, by) in enumerate(rows):
             if t < 0.5 + 0.5 * i:
                 continue
