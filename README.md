@@ -25,7 +25,7 @@ Grab the signed `arm64-v8a` APK from the **[Releases](../../releases)** page (re
 | `draw.blood` | Obsidian dark-mode UI layout and `ui.canvas` GPU renderers |
 | `main.blood` | `@export` JNI / `BloodView` bridge (`JNI_OnLoad`, `blood_android_*`) |
 | `tests.blood` | Pure-Blood unit and headless `ui.Scene` tests |
-| `android/host/` | Vendored Blood `v0.0.22` C23 Vulkan 1.1 + JNI host & `pulse_slot.c` |
+| `android/host/` | Vendored Blood `v0.0.22` C23 Vulkan 1.1 + JNI host |
 | `android/java/` | Vendored `org.bloodlang.ui.BloodView` + minimal `MainActivity.java` |
 | `.github/workflows/android-release.yml` | Builds `libapp.so` via Blood `0.0.22` + NDK, packages & signs APK, publishes GitHub Release |
 

@@ -447,7 +447,7 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     if (vt == NULL) return NULL;
     vt->vk = *vk;
     vt->dim = dim;
-    vt->mask.height = dim;
+    vt->mask.height = dim > BLOOD_ANDROID_ATLAS_MAX_HEIGHT ? BLOOD_ANDROID_ATLAS_MAX_HEIGHT : dim;
     vt->mask.pending_y0 = dim;
     vt->mask.pending_y1 = 0u;
 
@@ -693,6 +693,13 @@ BLOOD_VK_INTERNAL void blood_vk_text_bind(
     vk->CmdBindDescriptorSets(
         cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vt->pipeline_layout, 0u, 1u, vt->color_ready ? &vt->mixed_set : &vt->desc_set, 0u, NULL);
     vk->CmdBindVertexBuffers(cmd, 0u, 1u, &vt->frames[frame_idx].vb.buf, &off);
+}
+
+BLOOD_VK_INTERNAL uint64_t blood_vk_text_key(const BloodVkText *vt, uint32_t frame_idx) {
+    if (vt == NULL) return 0u;
+    // Capacity too: a grown buffer may get its old handle back.
+    return (uint64_t)vt->pipeline ^ ((uint64_t)vt->frames[frame_idx].vb.buf << 1u)
+        ^ ((uint64_t)vt->frames[frame_idx].vb.cap << 40u) ^ (vt->color_ready ? 1u : 0u);
 }
 
 BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload) {

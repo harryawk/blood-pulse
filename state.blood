@@ -225,9 +225,6 @@ pub struct App {
     pub orbit_y: f32 = 0.0
     pub orbit_active: bool = false
     pub orbit_time_s: f32 = 0.0
-
-    // Preserved across stateless Android surface events
-    pub pressed_id_bits: u64 = 0u64
 }
 
 pub fn App.default() -> App {

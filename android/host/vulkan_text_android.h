@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define BLOOD_VK_TEXT_FRAMES  2u
+#define BLOOD_VK_TEXT_FRAMES  4u
 #define BLOOD_VK_TEXT_BUCKETS 512u
 #ifndef BLOOD_VK_LOG_TAG
 #define BLOOD_VK_LOG_TAG      "BloodAndroid"
@@ -151,6 +151,8 @@ BLOOD_VK_INTERNAL void blood_vk_text_bind(
 // Color texture uploads use their independent pending span, even if both mask rows are zero.
 // Commit an upload after `vkQueueSubmit` succeeds, clearing pending dirty rows and
 // recording that the atlas image is in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`.
+// Identifies the objects blood_vk_text_bind records, so recorded commands can be reused.
+BLOOD_VK_INTERNAL uint64_t blood_vk_text_key(const BloodVkText *vt, uint32_t frame_idx);
 BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload);
 
 BLOOD_VK_INTERNAL float blood_vk_text_measure(

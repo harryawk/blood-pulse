@@ -31,7 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /** Load the application's Blood library before constructing this view. */
-public final class BloodView extends FrameLayout implements SurfaceHolder.Callback {
+public final class BloodView extends FrameLayout implements SurfaceHolder.Callback2 {
     private static native long open(Context context, byte[] state);
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
@@ -48,7 +48,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
-    private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
     private final OverScroller fling;
     private volatile Handler worker;
@@ -57,28 +56,39 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile byte[] restored;
     // One gate per Surface. Only the render thread starts GPU work.
     private static final int LIVE = 0, BUSY = 1;
-    private boolean[] surfaceLive;
+    private volatile boolean[] surfaceLive;
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
-    private boolean scheduled, inFlight, pending;
     private Boolean darkIcons;
     private WindowInsets edges;
     private int animations;
     // Only accessed by the render thread, including during save and detach.
     private long token;
-    private boolean configured, dragging;
+    private boolean configured, dragging, scheduled, editing;
+    private Choreographer clock;
 
     public BloodView(Context context) {
+        this(context, null);
+    }
+
+    /**
+     * Draws straight into `window` when it is given, so Android starts no renderer of its own and
+     * keeps no second full-screen layer. Other Views in that window, text fields too, stay invisible.
+     */
+    public BloodView(Context context, android.view.Window window) {
         super(context);
         config = ViewConfiguration.get(context);
         fling = new OverScroller(context);
-        SurfaceView canvas = new SurfaceView(context);
-        canvas.getHolder().addCallback(this);
-        addView(canvas, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
+        if (window != null) window.takeSurface(this);
+        else {
+            SurfaceView canvas = new SurfaceView(context);
+            canvas.getHolder().addCallback(this);
+            canvas.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(canvas, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
+        }
         reader = new BloodAccessibility(this);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        canvas.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         editor = new BloodEditor(this);
         editor.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         addView(editor, 1, 1);
@@ -109,7 +119,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             thread.start();
         }
         Handler owner = new Handler(thread.getLooper());
-        owner.post(() -> token = open(getContext(), restored));
+        owner.post(() -> {
+            clock = Choreographer.getInstance();
+            token = open(getContext(), restored);
+        });
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
         lastFontScale = 0;
@@ -118,6 +131,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (getRootView().findFocus() == null) requestFocus();
         applyIcons();
         requestApplyInsets();
+    }
+
+    @Override public void surfaceRedrawNeeded(SurfaceHolder holder) {
+        requestFrame();
     }
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
@@ -133,25 +150,38 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         ready = true;
         owner.post(() -> {
             cancelTouch(System.nanoTime());
-            synchronized (live) {
-                if (!live[LIVE]) return;
-                live[BUSY] = true;
-            }
-            try {
-                configured = window(token, surface, w, h, d);
-            } finally {
-                finishGpuWork(live);
-            }
-            if (!configured) {
-                post(() -> { if (worker == owner) ready = false; });
-                return;
-            }
-            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null, reduced);
+            configure(owner, surface, live, w, h, d, 20);
         });
         accessChanged();
         edges = null;
         updateEdges(getRootWindowInsets());
         requestFrame();
+    }
+
+    private Runnable retry;
+
+    // Just after another app closes, its graphics memory may not be free yet and setup fails once.
+    private void configure(Handler owner, Surface surface, boolean[] live, int w, int h, float d, int tries) {
+        if (retry != null) owner.removeCallbacks(retry);
+        retry = null;
+        synchronized (live) {
+            if (!live[LIVE]) return;
+            live[BUSY] = true;
+        }
+        try {
+            configured = window(token, surface, w, h, d);
+        } finally {
+            finishGpuWork(live);
+        }
+        if (configured) {
+            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null, reduced);
+            schedule();
+        } else if (tries > 0) {
+            retry = () -> configure(owner, surface, live, w, h, d, tries - 1);
+            owner.postDelayed(retry, 100);
+        } else {
+            post(() -> { if (worker == owner) ready = false; });
+        }
     }
 
     private static void finishGpuWork(boolean[] live) {
@@ -239,7 +269,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         reader.detach();
         pendingKeys.clear();
         changingFocus = false;
-        ready = visible = inFlight = false;
+        ready = visible = false;
         super.onDetachedFromWindow();
     }
 
@@ -369,7 +399,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
     // a frame that includes the Tab installs the new Editable on this thread.
     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
-    private boolean changingFocus;
+    private volatile boolean changingFocus;
 
     void tab(boolean reverse) {
         navigate(reverse ? 2 : 0, System.nanoTime());
@@ -480,9 +510,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             dragging = (flags & DRAGGING) != 0;
             scrubbing = (flags & CAPTURE) != 0;
         }
-        if ((flags & FRAME) != 0) post(() -> {
-            if (worker == owner) requestFrame();
-        });
+        if ((flags & FRAME) != 0) schedule();
         return flags;
     }
 
@@ -512,17 +540,25 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
     }
 
-    /** Request a single display tick on the UI thread. */
+    /** Request a single display tick. Call from any thread. */
     public void requestFrame() {
-        pending = true;
-        if (!visible || !ready || scheduled || inFlight) return;
+        Handler owner = worker;
+        if (owner == null) return;
+        if (owner.getLooper().isCurrentThread()) schedule();
+        else owner.post(this::schedule);
+    }
+
+    private void schedule() {
+        if (!visible || !ready || scheduled) return;
         scheduled = true;
         clock.postFrameCallback(frame);
     }
 
     private void stopFrames() {
-        clock.removeFrameCallback(frame);
-        scheduled = false;
+        if (worker != null) worker.post(() -> {
+            clock.removeFrameCallback(frame);
+            scheduled = false;
+        });
         stopTouch();
     }
 
@@ -536,32 +572,32 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    // Runs on the render thread. The UI thread hears of a frame only when it has work to do.
     private void drawFrame(long ns) {
-        scheduled = pending = false;
-        inFlight = true;
+        scheduled = false;
+        if (!visible || !ready) return;
         boolean afterTab = changingFocus;
         boolean[] live = surfaceLive;
         Handler owner = worker;
-        owner.post(() -> {
-            if (visible && ready) advanceFling(owner, ns);
-            boolean moving = !fling.isFinished();
-            int flags = visible && ready && configured ? tick(ns, live) : 0;
-            if ((flags & SNAPSHOT) != 0) snapshot();
-            if (visible && ready) reportBack(owner, flags);
-            byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
-            byte[] state = (flags & 2) != 0 ? editorState(token) : null;
+        if (owner == null) return;
+        advanceFling(owner, ns);
+        boolean moving = !fling.isFinished();
+        int flags = configured ? tick(ns, live) : 0;
+        if ((flags & SNAPSHOT) != 0) snapshot();
+        reportBack(owner, flags);
+        byte[] tree = reader.enabled ? readerState(token) : null;
+        byte[] state = (flags & 2) != 0 ? editorState(token) : null;
+        if (tree != null || state != null || editing || afterTab) {
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
             post(() -> {
-                if (worker != owner) return;
-                if (visible && ready && surfaceLive == live) {
-                    editor.sync(state, density, font);
-                    if (afterTab) resumeKeys();
-                    if (tree != null) reader.update(tree, density);
-                }
-                inFlight = false;
-                if (pending || (flags & FRAME) != 0 || moving) requestFrame();
+                if (worker != owner || !visible || !ready || surfaceLive != live) return;
+                editor.sync(state, density, font);
+                if (afterTab) resumeKeys();
+                if (tree != null) reader.update(tree, density);
             });
-        });
+        }
+        editing = state != null;
+        if ((flags & FRAME) != 0 || moving) schedule();
     }
 
     private VelocityTracker velocity;
@@ -694,7 +730,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     flingX = flingY = 0;
                     fling.fling(0, 0, vx, vy, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE);
                     send(SCROLL, PRECISE | BEGAN << 19, 0, 0, ns, null);
-                    post(this::requestFrame);
+                    schedule();
                 }
             } else send(UP, 0, dp(e.getX()), dp(e.getY()), ns, null);
             velocity.recycle();

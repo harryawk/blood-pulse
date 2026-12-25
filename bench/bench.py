@@ -40,6 +40,8 @@ def measure(pid, pkg):
     if pkg + "/" not in sh("dumpsys activity activities | grep topResumedActivity"):
         raise RuntimeError(f"{pkg} lost the foreground, so this run is not valid")
     frames = [int(n) for n in re.findall(rf"layerName = .*{re.escape(pkg)}/.*\n(?:.*\n)*?totalFrames = (\d+)", dump)]
+    if not max(frames, default=0):
+        raise RuntimeError(f"{pkg} drew nothing")
     return {
         "cpu": round(100 * (c1 - c0) / (t1 - t0), 2),
         "fps": round(max(frames, default=0) / (float(dump.split()[0]) - f0), 1),
@@ -76,7 +78,7 @@ def one_run(pkg):
     launch = sh(f"am start -W -n {pkg}/.MainActivity")
     r = {"launch_ms": int(re.search(r"TotalTime: (\d+)", launch)[1])}
     pid = sh(f"pidof {pkg}").strip()
-    time.sleep(8)
+    time.sleep(25)  # Android's first full GC adds 5-7 MB to any app after 10-20 s; measure past it
     for scene, taps in (("breathe", []), ("lab", ["lab"])):
         for t in taps:
             sh("input tap %d %d" % TAP[t])

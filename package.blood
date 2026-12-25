@@ -28,10 +28,6 @@ Package {
             "blood_android_reader",
             "blood_android_editor",
             "blood_android_register_view",
-            "pulse_slot_alloc",
-            "pulse_slot_handle",
-            "pulse_slot_ptr",
-            "pulse_slot_free",
         ]
         common: Link {
             c_sources: [
@@ -40,7 +36,6 @@ Package {
                 "android/host/wrap_vulkan_text_android.c",
                 "android/host/wrap_text_android.c",
                 "android/host/wrap_text_atlas_android.c",
-                "android/host/pulse_slot.c",
             ]
             include_dirs: ["android"]
             c_flags: ["-std=c23", "-DBLOOD_ANDROID_VIEW"]

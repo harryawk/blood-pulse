@@ -6,20 +6,23 @@
 // per-instance `VkQuadGpu` vertices, and draws them with embedded Vulkan 1.1 SPIR-V.
 //
 // Synchronisation contract:
-// - `BLOOD_VK_FRAMES` (2) frame slots each own a command pool, primary command buffer,
-//   `image_available` semaphore, signaled-on-create `in_flight` fence, unsignaled
-//   `acquire_fence` (paired with `vkAcquireNextImageKHR` so recovery/teardown never
-//   destroy `image_available` while an async acquire signal is pending), and persistently
-//   mapped host-visible/coherent vertex buffer.
+// - `BLOOD_VK_FRAMES` (4) frame slots each own a command pool, a primary command buffer per
+//   swapchain image, `image_available` semaphore, and persistently mapped host-visible/coherent
+//   vertex buffer.
+// - Each `BLOOD_VK_GROUP` slots share a fence, submitted with the group's last slot and waited on
+//   when the group is entered again: half the driver round trips of a fence per frame.
+// - A command buffer is recorded again only when `vk_frame_key` changes.
 // - Scratch partitioning, vertex buffer growth, and scene upload happen after
-//   `vkWaitForFences(in_flight)` and before `vkAcquireNextImageKHR`, so OOM never strands
+//   the group's `vkWaitForFences` and before `vkAcquireNextImageKHR`, so OOM never strands
 //   an acquired image or semaphore.
-// - `in_flight` is reset only immediately before `vkQueueSubmit`, after command recording
-//   succeeds; `OUT_OF_DATE` or timeout on acquire leaves the fence signaled.
+// - A fence is waited on and reset only while `fence_submitted`, so a dropped frame never waits on a
+//   fence that nothing will signal.
+// - Every acquired image is submitted (`vk_abandon_image` on failure), so `vkDeviceWaitIdle` also
+//   covers `image_available`.
 // - Every `vkCreate*` / `vkAllocate*` writes into a local temporary handle and publishes
 //   into renderer state only on `VK_SUCCESS`, because Vulkan leaves out-handles undefined
 //   on error.
-// - `VK_ERROR_DEVICE_LOST` (or a failed `vkDeviceWaitIdle` during mid-flight recovery) is
+// - `VK_ERROR_DEVICE_LOST` (or a failed `vk_abandon_image`) is
 //   latched terminally so subsequent `present` calls return 0 without incrementing
 //   `dropped_frames` or rescheduling vsync retries.
 // - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to geometry-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
@@ -56,7 +59,9 @@
 #include "shaders_spv.h"
 #include "vulkan_text_android.h"
 
-#define BLOOD_VK_FRAMES                     2u
+#define BLOOD_VK_FRAMES                     4u
+#define BLOOD_VK_GROUP                      2u // Slots that share one fence.
+#define BLOOD_VK_CMD_CACHE                  8u // Command buffers per slot, one per swapchain image.
 #define BLOOD_VK_INITIAL_QUADS              256u
 #define BLOOD_VK_MAX_QUADS                  262144u
 #define BLOOD_VK_ACQUIRE_TIMEOUT_NS         1000000000uLL
@@ -113,7 +118,7 @@ typedef struct VkChosenFormat {
     X(CreateShaderModule) X(DestroyShaderModule) \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) \
     X(CreateGraphicsPipelines) X(DestroyPipeline) \
-    X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) \
+    X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) \
     X(CmdBindPipeline) X(CmdPushConstants) X(CmdBindVertexBuffers) X(CmdDraw) \
@@ -139,10 +144,9 @@ typedef struct BloodVkDispatch {
 
 typedef struct BloodVkFrame {
     VkCommandPool cmd_pool;
-    VkCommandBuffer cmd_buf;
+    VkCommandBuffer cmd_bufs[BLOOD_VK_CMD_CACHE];
+    uint64_t cmd_keys[BLOOD_VK_CMD_CACHE]; // What each buffer holds; 0 = record before use.
     VkSemaphore image_available;
-    VkFence in_flight;
-    VkFence acquire_fence;
     VkBuffer vb;
     VkDeviceMemory vb_mem;
     void *vb_mapped;
@@ -150,7 +154,6 @@ typedef struct BloodVkFrame {
     VkDescriptorSet pixel_set;
     uint64_t generation;
     uint32_t offsets[ANDROID_IMAGE_SLOTS];
-    bool acquire_fence_pending;
 } BloodVkFrame;
 
 struct BloodAndroidRenderer {
@@ -170,12 +173,11 @@ struct BloodAndroidRenderer {
     VkSurfaceTransformFlagBitsKHR pre_transform;
     VkExtent2D extent;
     bool has_mutable_swapchain, swapchain_dirty;
-    bool surface_lost, surface_recreate_pending, device_lost, quad_cap_logged, text_disabled;
+    bool surface_lost, surface_recreate_pending, device_lost, acquire_orphaned, quad_cap_logged, text_disabled;
     VkSwapchainKHR swapchain;
     VkImageView *image_views;
     VkFramebuffer *framebuffers;
     VkSemaphore *render_finished;
-    VkFence *images_in_flight;
     VkRenderPass render_pass;
     VkPipelineLayout pipeline_layout;
     VkDescriptorSetLayout pixel_layout;
@@ -185,6 +187,8 @@ struct BloodAndroidRenderer {
     BloodVkText *text_pass;
     QuadInst *quad_scratch;
     BloodVkFrame frames[BLOOD_VK_FRAMES];
+    VkFence fences[BLOOD_VK_FRAMES / BLOOD_VK_GROUP];
+    bool fence_submitted[BLOOD_VK_FRAMES / BLOOD_VK_GROUP]; // Pending or signaled, not yet reset.
     uint64_t dropped_frames;
 };
 
@@ -240,20 +244,6 @@ static void vk_note_err(BloodAndroidRenderer *r, VkResult rc) {
         r->swapchain_dirty = true;
         if (r->recreate_fails >= BLOOD_VK_MAX_RECREATE_FAILS) r->device_lost = true;
     }
-}
-
-// Waits for every frame slot's pending acquire fence without resetting it (callers reset
-// before re-acquiring). Returns false and latches device_lost if any wait fails unexpectedly.
-static bool vk_wait_all_acquire_fences(BloodAndroidRenderer *r) {
-    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
-        const BloodVkFrame *f = &r->frames[i];
-        if (!f->acquire_fence_pending || f->acquire_fence == VK_NULL_HANDLE) continue;
-        if (r->vk.WaitForFences == NULL) { r->device_lost = true; return false; }
-        VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->acquire_fence, VK_TRUE, UINT64_MAX);
-        if (rc == VK_ERROR_DEVICE_LOST) { r->device_lost = true; continue; }
-        if (rc != VK_SUCCESS) { r->device_lost = true; return false; }
-    }
-    return true;
 }
 
 static bool vk_transform_swaps_axes(VkSurfaceTransformFlagBitsKHR t) {
@@ -685,9 +675,10 @@ static void vk_destroy_swapchain(BloodAndroidRenderer *r) {
         if (r->image_views && r->image_views[i] != VK_NULL_HANDLE) r->vk.DestroyImageView(r->device, r->image_views[i], NULL);
         if (r->render_finished && r->render_finished[i] != VK_NULL_HANDLE) r->vk.DestroySemaphore(r->device, r->render_finished[i], NULL);
     }
-    free(r->framebuffers); free(r->image_views); free(r->render_finished); free(r->images_in_flight);
-    r->framebuffers = NULL; r->image_views = NULL; r->render_finished = NULL; r->images_in_flight = NULL;
+    free(r->framebuffers); free(r->image_views); free(r->render_finished);
+    r->framebuffers = NULL; r->image_views = NULL; r->render_finished = NULL;
     r->image_count = 0u; r->extent = (VkExtent2D){ 0u, 0u };
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) memset(r->frames[i].cmd_keys, 0, sizeof(r->frames[i].cmd_keys));
     r->swapchain_format = VK_FORMAT_UNDEFINED;
     if (r->swapchain != VK_NULL_HANDLE) {
         r->vk.DestroySwapchainKHR(r->device, r->swapchain, NULL);
@@ -748,7 +739,6 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         r->device_lost = true;
         return false;
     }
-    if (!vk_wait_all_acquire_fences(r)) return false;
     VkResult wait_rc = r->vk.DeviceWaitIdle(r->device);
     if (wait_rc == VK_ERROR_DEVICE_LOST || (wait_rc == VK_SUCCESS && r->device_lost)) {
         vk_destroy_swapchain(r);
@@ -827,9 +817,8 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
     r->image_views = vk_alloc_n(n, sizeof(*r->image_views));
     r->framebuffers = vk_alloc_n(n, sizeof(*r->framebuffers));
     r->render_finished = vk_alloc_n(n, sizeof(*r->render_finished));
-    r->images_in_flight = vk_alloc_n(n, sizeof(*r->images_in_flight));
     r->image_count = n;
-    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight) goto fail;
+    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished) goto fail;
     rc = r->vk.GetSwapchainImagesKHR(r->device, r->swapchain, &n, imgs);
     if (rc != VK_SUCCESS || n != r->image_count) { if (rc != VK_SUCCESS) vk_note_err(r, rc); goto fail; }
 
@@ -927,29 +916,24 @@ static bool vk_create_pixel_sets(BloodAndroidRenderer *r) {
 }
 
 static bool vk_create_frames(BloodAndroidRenderer *r) {
-    const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = r->queue_family };
+    const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = r->queue_family };
     const VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
-    const VkFenceCreateInfo afci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
         BloodVkFrame *f = &r->frames[i];
         VkCommandPool cp_tmp = VK_NULL_HANDLE;
         if (r->vk.CreateCommandPool(r->device, &pci, NULL, &cp_tmp) != VK_SUCCESS) return false;
         f->cmd_pool = cp_tmp;
-        const VkCommandBufferAllocateInfo aci = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = f->cmd_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1u };
-        VkCommandBuffer cb_tmp = VK_NULL_HANDLE;
-        if (r->vk.AllocateCommandBuffers(r->device, &aci, &cb_tmp) != VK_SUCCESS) return false;
-        f->cmd_buf = cb_tmp;
+        const VkCommandBufferAllocateInfo aci = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = f->cmd_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = BLOOD_VK_CMD_CACHE };
+        if (r->vk.AllocateCommandBuffers(r->device, &aci, f->cmd_bufs) != VK_SUCCESS) return false;
         VkSemaphore sem_tmp = VK_NULL_HANDLE;
         if (r->vk.CreateSemaphore(r->device, &sci, NULL, &sem_tmp) != VK_SUCCESS) return false;
         f->image_available = sem_tmp;
+    }
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES / BLOOD_VK_GROUP; i++) {
         VkFence fen_tmp = VK_NULL_HANDLE;
         if (r->vk.CreateFence(r->device, &fci, NULL, &fen_tmp) != VK_SUCCESS) return false;
-        f->in_flight = fen_tmp;
-        VkFence acq_tmp = VK_NULL_HANDLE;
-        if (r->vk.CreateFence(r->device, &afci, NULL, &acq_tmp) != VK_SUCCESS) return false;
-        f->acquire_fence = acq_tmp;
-        f->acquire_fence_pending = false;
+        r->fences[i] = fen_tmp;
     }
     return true;
 }
@@ -1127,24 +1111,22 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
 }
 
 static bool vk_record_frame(
-    BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t frame_idx, uint32_t img_idx,
+    BloodAndroidRenderer *r, const BloodVkFrame *f, VkCommandBuffer cmd, uint32_t frame_idx, uint32_t img_idx,
     uint32_t draw_nq, VkDraws *draws,
     const BloodVkTextFramePrep *tprep) {
-    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    VkResult rc = r->vk.ResetCommandPool(r->device, f->cmd_pool, 0u);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
-    rc = r->vk.BeginCommandBuffer(f->cmd_buf, &bi);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkResult rc = r->vk.BeginCommandBuffer(cmd, &bi);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     if (tprep->has_upload) {
-        blood_vk_text_record_upload(r->text_pass, f->cmd_buf, frame_idx, tprep->upload_y0, tprep->upload_y1);
+        blood_vk_text_record_upload(r->text_pass, cmd, frame_idx, tprep->upload_y0, tprep->upload_y1);
     }
     const VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
     const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = r->render_pass, .framebuffer = r->framebuffers[img_idx], .renderArea = { .extent = r->extent }, .clearValueCount = 1u, .pClearValues = &clear };
     const VkViewport vp = { 0.0f, 0.0f, (float)r->extent.width, (float)r->extent.height, 0.0f, 1.0f };
     const VkRect2D sc = { .extent = r->extent };
-    r->vk.CmdBeginRenderPass(f->cmd_buf, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    r->vk.CmdSetViewport(f->cmd_buf, 0u, 1u, &vp);
-    r->vk.CmdSetScissor(f->cmd_buf, 0u, 1u, &sc);
+    r->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    r->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
+    r->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
     if (draw_nq > 0u || tprep->total_quads > 0u) {
         float s = (isfinite(r->scale) && r->scale > 0.0f) ? r->scale : 1.0f;
         bool swap_axes = vk_transform_swaps_axes(r->pre_transform);
@@ -1160,110 +1142,73 @@ static bool vk_record_frame(
                 uint32_t count = draws->counts[type][b];
                 if (!count) continue;
                 if (bound != 1u) {
-                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
-                    r->vk.CmdPushConstants(f->cmd_buf, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
-                    r->vk.CmdBindVertexBuffers(f->cmd_buf, 0u, 1u, &f->vb, &off);
-                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    r->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
+                    r->vk.CmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
+                    r->vk.CmdBindVertexBuffers(cmd, 0u, 1u, &f->vb, &off);
+                    r->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                         r->pipeline_layout, 0, 1, &f->pixel_set, 0, NULL);
                     bound = 1u;
                 }
-                r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, count, 0, draws->first[type]);
+                r->vk.CmdDraw(cmd, type == TRIANGLE ? 3 : 6, count, 0, draws->first[type]);
                 draws->first[type] += count;
             }
             if (tprep->band_counts[b] > 0u) {
                 if (bound != 2u) {
-                    blood_vk_text_bind(r->text_pass, f->cmd_buf, frame_idx, &tpc);
+                    blood_vk_text_bind(r->text_pass, cmd, frame_idx, &tpc);
                     bound = 2u;
                 }
-                r->vk.CmdDraw(f->cmd_buf, 6u, tprep->band_counts[b], 0u, t_off);
+                r->vk.CmdDraw(cmd, 6u, tprep->band_counts[b], 0u, t_off);
                 t_off += tprep->band_counts[b];
             }
         }
     }
-    r->vk.CmdEndRenderPass(f->cmd_buf);
-    rc = r->vk.EndCommandBuffer(f->cmd_buf);
+    r->vk.CmdEndRenderPass(cmd);
+    rc = r->vk.EndCommandBuffer(cmd);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     return true;
 }
 
-// Caller must have already observed f->acquire_fence signaled (WaitForFences == VK_SUCCESS).
-static bool vk_reset_acquire_fence(BloodAndroidRenderer *r, BloodVkFrame *f) {
-    VkResult rc = r->vk.ResetFences(r->device, 1u, &f->acquire_fence);
-    if (rc == VK_SUCCESS) return true;
-    vk_note_err(r, rc);
-    r->vk.DestroyFence(r->device, f->acquire_fence, NULL);
-    f->acquire_fence = VK_NULL_HANDLE;
-    if (r->device_lost) return false;
-    const VkFenceCreateInfo afci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkFence acq_tmp = VK_NULL_HANDLE;
-    if (r->vk.CreateFence(r->device, &afci, NULL, &acq_tmp) != VK_SUCCESS) {
-        r->device_lost = true;
-        return false;
+static uint64_t vk_hash(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = data;
+    for (; n >= 8u; n -= 8u, p += 8u) {
+        uint64_t w;
+        memcpy(&w, p, 8u);
+        h = (h ^ w) * 0x9E3779B97F4A7C15uLL;
+        h ^= h >> 32u;
     }
-    f->acquire_fence = acq_tmp;
-    return true;
+    for (; n > 0u; n--, p++) h = (h ^ *p) * 0x100000001B3uLL;
+    return h;
 }
 
-static bool vk_recover_sync(BloodAndroidRenderer *r, BloodVkFrame *f, bool reset_fence) {
-    bool waited_acq = false;
-    if (f->acquire_fence_pending && f->acquire_fence != VK_NULL_HANDLE) {
-        VkResult acq_wait = r->vk.WaitForFences(r->device, 1u, &f->acquire_fence, VK_TRUE, UINT64_MAX);
-        if (acq_wait == VK_SUCCESS) {
-            waited_acq = true;
-            f->acquire_fence_pending = false;
-        } else if (acq_wait == VK_ERROR_DEVICE_LOST) {
-            f->acquire_fence_pending = false;
-            r->device_lost = true;
-        } else {
-            // Async acquire signal may still be pending; leave image_available and acquire_fence intact.
-            r->device_lost = true;
-            return false;
-        }
-    }
-    VkResult wait_rc = r->vk.DeviceWaitIdle(r->device);
-    if (wait_rc != VK_SUCCESS && wait_rc != VK_ERROR_DEVICE_LOST) {
-        // In-flight sync objects may still be referenced by the device; leave them for teardown.
+// Everything vk_record_frame reads. Instance data lives in mapped buffers, so a frame that only
+// moves or recolors things has the same key and resubmits its recorded commands.
+static uint64_t vk_frame_key(const BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t img_idx,
+    const VkDraws *draws, const BloodVkTextFramePrep *tprep) {
+    if (tprep->has_upload) return 0u;
+    const uint64_t fixed[] = {
+        (uint64_t)r->framebuffers[img_idx], (uint64_t)r->pipeline, (uint64_t)f->vb,
+        ((uint64_t)f->vb_capacity << 32u) | f->pixel_capacity,
+        ((uint64_t)r->extent.width << 32u) | r->extent.height, r->pre_transform,
+        blood_vk_text_key(r->text_pass, r->frame_index), tprep->total_quads,
+    };
+    uint64_t h = vk_hash(1u, fixed, sizeof(fixed));
+    h = vk_hash(h, &r->scale, sizeof(r->scale));
+    h = vk_hash(h, draws, sizeof(*draws));
+    h = vk_hash(h, tprep->band_counts, sizeof(tprep->band_counts));
+    return h ? h : 1u;
+}
+
+// An acquired image that will not be drawn still signals image_available. Consume the signal so the
+// semaphore can be used again; the swapchain is rebuilt because the image is never presented.
+static void vk_abandon_image(BloodAndroidRenderer *r, const BloodVkFrame *f) {
+    r->swapchain_dirty = true;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1u,
+        .pWaitSemaphores = &f->image_available, .pWaitDstStageMask = &stage };
+    if (r->vk.QueueSubmit(r->queue, 1u, &si, VK_NULL_HANDLE) != VK_SUCCESS) {
         r->device_lost = true;
-        return false;
+        r->acquire_orphaned = true;
     }
-    if (f->image_available != VK_NULL_HANDLE) {
-        r->vk.DestroySemaphore(r->device, f->image_available, NULL);
-        f->image_available = VK_NULL_HANDLE;
-    }
-    if (reset_fence) {
-        VkFence old = f->in_flight;
-        if (r->images_in_flight != NULL) {
-            for (uint32_t i = 0u; i < r->image_count; i++) {
-                if (r->images_in_flight[i] == old) r->images_in_flight[i] = VK_NULL_HANDLE;
-            }
-        }
-        if (old != VK_NULL_HANDLE) {
-            r->vk.DestroyFence(r->device, old, NULL);
-            f->in_flight = VK_NULL_HANDLE;
-        }
-    }
-    if (wait_rc == VK_ERROR_DEVICE_LOST || r->device_lost) {
-        r->device_lost = true;
-        return false;
-    }
-    if (waited_acq && !vk_reset_acquire_fence(r, f)) return false;
-    const VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    VkSemaphore sem_tmp = VK_NULL_HANDLE;
-    if (r->vk.CreateSemaphore(r->device, &sci, NULL, &sem_tmp) != VK_SUCCESS) {
-        r->device_lost = true;
-        return false;
-    }
-    f->image_available = sem_tmp;
-    if (reset_fence) {
-        const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
-        VkFence fen_tmp = VK_NULL_HANDLE;
-        if (r->vk.CreateFence(r->device, &fci, NULL, &fen_tmp) != VK_SUCCESS) {
-            r->device_lost = true;
-            return false;
-        }
-        f->in_flight = fen_tmp;
-    }
-    return true;
 }
 
 static void blood_vk_destroy(BloodAndroidRenderer *r) {
@@ -1273,11 +1218,10 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
         if (r->vk.DestroyDevice == NULL) {
             safe_to_destroy = false;
         } else if (r->queue != VK_NULL_HANDLE) {
-            bool acq_ok = vk_wait_all_acquire_fences(r);
             VkResult wait_rc = (r->vk.DeviceWaitIdle != NULL)
                 ? r->vk.DeviceWaitIdle(r->device)
                 : VK_ERROR_OUT_OF_HOST_MEMORY;
-            safe_to_destroy = acq_ok && (wait_rc == VK_SUCCESS || wait_rc == VK_ERROR_DEVICE_LOST);
+            safe_to_destroy = !r->acquire_orphaned && (wait_rc == VK_SUCCESS || wait_rc == VK_ERROR_DEVICE_LOST);
         }
         if (safe_to_destroy) {
             blood_vk_text_destroy(r->text_pass, true);
@@ -1291,11 +1235,11 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
                 BloodVkFrame *f = &r->frames[i];
                 vk_destroy_vb(r, f);
-                if (f->in_flight != VK_NULL_HANDLE && r->vk.DestroyFence != NULL) r->vk.DestroyFence(r->device, f->in_flight, NULL);
-                if (f->acquire_fence != VK_NULL_HANDLE && r->vk.DestroyFence != NULL) r->vk.DestroyFence(r->device, f->acquire_fence, NULL);
                 if (f->image_available != VK_NULL_HANDLE && r->vk.DestroySemaphore != NULL) r->vk.DestroySemaphore(r->device, f->image_available, NULL);
                 if (f->cmd_pool != VK_NULL_HANDLE && r->vk.DestroyCommandPool != NULL) r->vk.DestroyCommandPool(r->device, f->cmd_pool, NULL);
             }
+            for (uint32_t i = 0u; i < BLOOD_VK_FRAMES / BLOOD_VK_GROUP; i++)
+                if (r->fences[i] != VK_NULL_HANDLE && r->vk.DestroyFence != NULL) r->vk.DestroyFence(r->device, r->fences[i], NULL);
             if (r->vk.DestroyDevice != NULL) r->vk.DestroyDevice(r->device, NULL);
         } else {
 #if defined(__ANDROID__)
@@ -1307,7 +1251,6 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             free(r->framebuffers);
             free(r->image_views);
             free(r->render_finished);
-            free(r->images_in_flight);
         }
     }
     if (safe_to_destroy) {
@@ -1503,13 +1446,15 @@ static uint64_t blood_vk_present(
     }
 
     BloodVkFrame *f = &r->frames[r->frame_index];
-    if (f->in_flight == VK_NULL_HANDLE || f->image_available == VK_NULL_HANDLE ||
-        f->acquire_fence == VK_NULL_HANDLE) {
-        r->device_lost = true;
-        return 0uLL;
+    VkResult rc;
+    uint32_t group = r->frame_index / BLOOD_VK_GROUP;
+    // Entering a group: its last submission's fence also covers the group's earlier ones.
+    if (r->fence_submitted[group] && r->frame_index % BLOOD_VK_GROUP == 0u) {
+        rc = r->vk.WaitForFences(r->device, 1u, &r->fences[group], VK_TRUE, UINT64_MAX);
+        if (rc == VK_SUCCESS) rc = r->vk.ResetFences(r->device, 1u, &r->fences[group]);
+        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
+        r->fence_submitted[group] = false;
     }
-    VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->in_flight, VK_TRUE, UINT64_MAX);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
@@ -1552,65 +1497,45 @@ static uint64_t blood_vk_present(
         }
     }
 
-    if (f->acquire_fence_pending) {
-        rc = r->vk.WaitForFences(r->device, 1u, &f->acquire_fence, VK_TRUE, UINT64_MAX);
-        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
-        f->acquire_fence_pending = false;
-        if (!vk_reset_acquire_fence(r, f)) goto drop;
-    }
     uint32_t img_idx = 0u;
     VkResult acq = r->vk.AcquireNextImageKHR(
-        r->device, r->swapchain, BLOOD_VK_ACQUIRE_TIMEOUT_NS, f->image_available, f->acquire_fence, &img_idx);
+        r->device, r->swapchain, BLOOD_VK_ACQUIRE_TIMEOUT_NS, f->image_available, VK_NULL_HANDLE, &img_idx);
     if (acq == VK_TIMEOUT || acq == VK_NOT_READY) goto drop;
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         vk_note_err(r, acq);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
     }
-    f->acquire_fence_pending = true;
     if (img_idx >= r->image_count) {
-        (void)vk_recover_sync(r, f, false);
-        if (!r->device_lost) r->swapchain_dirty = true;
+        vk_abandon_image(r, f);
         goto drop;
     }
     bool suboptimal = (acq == VK_SUBOPTIMAL_KHR);
-    if (r->images_in_flight[img_idx] != VK_NULL_HANDLE && r->images_in_flight[img_idx] != f->in_flight) {
-        rc = r->vk.WaitForFences(r->device, 1u, &r->images_in_flight[img_idx], VK_TRUE, UINT64_MAX);
-        if (rc != VK_SUCCESS) {
-            vk_note_err(r, rc);
-            (void)vk_recover_sync(r, f, false);
-            if (!r->device_lost) r->swapchain_dirty = true;
+    uint32_t slot = img_idx % BLOOD_VK_CMD_CACHE;
+    uint64_t key = vk_frame_key(r, f, img_idx, &draws, &tprep);
+    if (key == 0u || f->cmd_keys[slot] != key) {
+        f->cmd_keys[slot] = 0u;
+        if (!vk_record_frame(r, f, f->cmd_bufs[slot], r->frame_index, img_idx, draw_nq, &draws, &tprep)) {
+            vk_abandon_image(r, f);
             goto drop;
         }
-    }
-    r->images_in_flight[img_idx] = f->in_flight;
-
-    if (!vk_record_frame(r, f, r->frame_index, img_idx, draw_nq, &draws, &tprep)) {
-        (void)vk_recover_sync(r, f, false);
-        if (!r->device_lost) r->swapchain_dirty = true;
-        goto drop;
-    }
-    rc = r->vk.ResetFences(r->device, 1u, &f->in_flight);
-    if (rc != VK_SUCCESS) {
-        vk_note_err(r, rc);
-        (void)vk_recover_sync(r, f, true);
-        if (!r->device_lost) r->swapchain_dirty = true;
-        goto drop;
+        f->cmd_keys[slot] = key;
     }
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = 1u, .pWaitSemaphores = &f->image_available, .pWaitDstStageMask = &wait_stage,
-        .commandBufferCount = 1u, .pCommandBuffers = &f->cmd_buf,
+        .commandBufferCount = 1u, .pCommandBuffers = &f->cmd_bufs[slot],
         .signalSemaphoreCount = 1u, .pSignalSemaphores = &r->render_finished[img_idx],
     };
-    rc = r->vk.QueueSubmit(r->queue, 1u, &submit, f->in_flight);
+    bool last = r->frame_index % BLOOD_VK_GROUP == BLOOD_VK_GROUP - 1u;
+    rc = r->vk.QueueSubmit(r->queue, 1u, &submit, last ? r->fences[group] : VK_NULL_HANDLE);
     if (rc != VK_SUCCESS) {
         vk_note_err(r, rc);
-        (void)vk_recover_sync(r, f, true);
-        if (!r->device_lost) r->swapchain_dirty = true;
+        vk_abandon_image(r, f);
         goto drop;
     }
+    if (last) r->fence_submitted[group] = true;
     if (r->text_pass != NULL && !r->text_disabled && tprep.has_upload) blood_vk_text_commit_submit(r->text_pass, true);
     const VkPresentInfoKHR pres_ci = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,

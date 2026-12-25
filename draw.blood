@@ -61,7 +61,7 @@ priv fn draw_header(s: App, mut v: ui.View<Msg>) {
         color: .Some(badge_fg)
         font: ui.Font { scale: 0.78, face: ui.FACE_SEMIBOLD }
     })
-    v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+    v.row_rev("header", s.tab.to_u64() + s.focus_sessions_today * 4u64, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
         v.rect("brand_dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot_st })
         v.text("brand", "PULSE", brand_st)
         v.space()
@@ -214,7 +214,7 @@ priv fn draw_breathe_tab(s: App, mut v: ui.View<Msg>) {
     let ro = breath_readout(p, s.breath_elapsed_ms, s.breath_running)
 
     // Pattern selector pills
-    v.row("patterns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+    v.row_rev("patterns", s.breath_pattern.to_u64(), ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         for i in 0..4u8 {
             let bp = breath_pattern(i)
             draw_chip(mut v, "bp_${i}", bp.name, s.breath_pattern == i, c_crimson_soft(), c_crimson_glow(), .SelectBreathPattern(i))
@@ -259,14 +259,14 @@ priv fn draw_breathe_tab(s: App, mut v: ui.View<Msg>) {
     // Stats row
     let calm_mins = s.breath_total_ms / 60_000u64
     let bpm_t = breath_bpm_tenths(p)
-    v.row("b_stats", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+    v.row_rev("b_stats", (calm_mins * 1_000_003u64 + s.breath_cycles) * 4u64 + s.breath_pattern.to_u64(), ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
         draw_stat_card(mut v, "st_cycles", "CYCLES", format_two(s.breath_cycles), c_text())
         draw_stat_card(mut v, "st_mins", "CALM MIN", format_two(calm_mins), c_cyan())
         draw_stat_card(mut v, "st_bpm", "TEMPO", "${format_tenths(bpm_t)} bpm", c_emerald())
     }
 
     // Primary controls
-    v.row("b_actions", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+    v.row_rev("b_actions", if s.breath_running { 1u64 } else { 0u64 }, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
         let cta = if s.breath_running { "Pause Session" } else { "Begin Session" }
         draw_action_btn(mut v, "btn_toggle", cta, c_crimson(), c_white(), c_crimson(), true, .ToggleBreath)
         draw_action_btn(mut v, "btn_reset", "Reset", c_surface2(), c_text(), c_border(), false, .ResetBreath)
@@ -308,7 +308,7 @@ priv fn paint_focus_ring(mut c: ui.canvas.Ctx, progress: f32, running: bool, w: 
 }
 
 priv fn draw_focus_tab(s: App, mut v: ui.View<Msg>) {
-    v.row("f_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+    v.row_rev("f_presets", s.focus_preset.to_u64(), ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         for i in 0..4u8 {
             draw_chip(mut v, "fp_${i}", focus_preset_label(i), s.focus_preset == i, c_cyan_soft(), c_cyan(), .SelectFocusPreset(i))
         }
@@ -358,12 +358,12 @@ priv fn draw_focus_tab(s: App, mut v: ui.View<Msg>) {
         v.text("note", "State persists across rotation via Blood snapshot", note_st)
     }
 
-    v.row("f_stats", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+    v.row_rev("f_stats", s.focus_minutes_today * 1_000_003u64 + s.focus_sessions_today, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
         draw_stat_card(mut v, "fs_count", "COMPLETED TODAY", "${s.focus_sessions_today} Sessions", c_text())
         draw_stat_card(mut v, "fs_mins", "FOCUSED TIME", "${s.focus_minutes_today} min", c_emerald())
     }
 
-    v.row("f_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+    v.row_rev("f_actions", if s.focus_running { 1u64 } else { 0u64 }, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
         let cta = if s.focus_running { "Pause" } else { "Start Focus" }
         draw_action_btn(mut v, "f_toggle", cta, c_cyan(), c_ink_dark(), c_cyan(), true, .ToggleFocus)
         draw_action_btn(mut v, "f_plus5", "+5m", c_surface2(), c_text(), c_border(), false, .AddFiveMin)
@@ -406,6 +406,14 @@ priv fn paint_constellation(mut c: ui.canvas.Ctx, s: App, w: f32, h: f32) {
     }
 }
 
+/// Everything the reaction card shows.
+priv fn react_rev(s: App) -> u64 {
+    let h = s.react_phase.to_u64() * 16u64 + s.react_count.to_u64()
+    h = h.wrapping_mul(1_000_003u64).wrapping_add(s.react_last_ms * 10_000u64 + s.react_best_ms)
+    for i in 0..8u64 { h = h.wrapping_mul(1_000_003u64).wrapping_add(s.react_history[i].to_u64()) }
+    h
+}
+
 priv fn draw_lab_tab(s: App, mut v: ui.View<Msg>) {
     // Reaction Speed Lab hero card
     let (r_bg, r_border, r_accent, r_title, r_sub) = if s.react_phase == REACT_WAITING {
@@ -445,7 +453,7 @@ priv fn draw_lab_tab(s: App, mut v: ui.View<Msg>) {
     let mini_best = v.style(ui.Style { color: .Some(c_emerald()), font: ui.Font { scale: 1.05, face: ui.FACE_BOLD } })
     let mini_avg = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { scale: 1.05, face: ui.FACE_BOLD } })
 
-    v.col("react_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: r_card_st }) { mut v =>
+    v.col_rev("react_card", react_rev(s), ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: r_card_st }) { mut v =>
         v.on_click(.TapReaction)
         v.text("rk", "REACTION SPEED LAB", r_kicker_st)
         v.text("rh", r_title, r_hero_st)
@@ -529,7 +537,7 @@ priv fn draw_lab_tab(s: App, mut v: ui.View<Msg>) {
     let iv_w = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { scale: 1.02, face: ui.FACE_BOLD } })
     let iv_c = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { scale: 1.02, face: ui.FACE_BOLD } })
     let iv_e = v.style(ui.Style { color: .Some(c_emerald()), font: ui.Font { scale: 1.02, face: ui.FACE_BOLD } })
-    v.row("info_strip", ui.Box { w: .Fill, h: .Hug, style: info_st }) { mut v =>
+    v.row_rev("info_strip", dt_tenths, ui.Box { w: .Fill, h: .Hug, style: info_st }) { mut v =>
         v.col("ic1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             v.text("k", "ENGINE", ik_st)
             v.text("v", "Blood 0.0.22", iv_w)
@@ -579,7 +587,7 @@ priv fn draw_tabbar(s: App, mut v: ui.View<Msg>) {
         corners: .Squircle
         pad: ui.Insets.all(6.0)
     })
-    v.row("tabbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: bar_st }) { mut v =>
+    v.row_rev("tabbar", s.tab.to_u64(), ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: bar_st }) { mut v =>
         draw_tab_item(mut v, "tab_breathe", "Breathe", TAB_BREATHE, s.tab == TAB_BREATHE)
         draw_tab_item(mut v, "tab_focus", "Focus", TAB_FOCUS, s.tab == TAB_FOCUS)
         draw_tab_item(mut v, "tab_lab", "Lab", TAB_LAB, s.tab == TAB_LAB)
